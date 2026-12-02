@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { firstBriefPrompt, stallPrompt, wakePrompt } from "./prompts.ts";
 import { isQuotaError, runPiAgent, summarizeToolCall } from "./runner.ts";
@@ -63,11 +63,27 @@ export interface AddMemberInput {
 	brief: string;
 	role?: MemberRole;
 	model?: string;
+	thinking?: string;
 	group?: string;
 	channels?: string[];
 	wakeMode?: WakeMode;
 	workspace?: "inherit" | "share" | "branch";
 	fork?: string;
+}
+
+/**
+ * Workers default to `medium` thinking when the coordinator runs `high`/`xhigh`, cutting worker
+ * turn latency 2–3x while keeping high-level planning sharp. Override globally with
+ * `PI_SWARM_WORKER_THINKING` or per member via `add{thinking}`.
+ */
+export function resolveWorkerThinking(memberThinking?: string, swarmThinking?: string): string | undefined {
+	const explicit = memberThinking?.trim();
+	if (explicit) return explicit;
+	const env = process.env.PI_SWARM_WORKER_THINKING?.trim();
+	if (env) return env;
+	const base = swarmThinking?.trim().toLowerCase();
+	if (base === "high" || base === "xhigh") return "medium";
+	return swarmThinking?.trim() || undefined;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -115,8 +131,12 @@ export class SwarmManager {
 	private runs = new Map<string, { stop: () => void; startedAt: number }>();
 	private ringing = new Map<string, { timer: NodeJS.Timeout; reason: string }>();
 	private lastPostAt = new Map<string, number>();
+	private memberEvents = new Map<string, { ts: number; label: string }[]>();
+	private webUrl: string | undefined;
 	private syncTimer?: NodeJS.Timeout;
 	private tickTimer?: NodeJS.Timeout;
+	private boardWatcher?: FSWatcher;
+	private watchDebounce?: NodeJS.Timeout;
 	private listeners = new Set<() => void>();
 	private savedTools: string[] | null = null;
 	private lastSignature = "";
@@ -146,6 +166,31 @@ export class SwarmManager {
 
 	get activeRuns(): number {
 		return this.runs.size;
+	}
+
+	get webDashboardUrl(): string | undefined {
+		return this.webUrl;
+	}
+
+	setWebUrl(url: string | undefined): void {
+		this.webUrl = url;
+		this.refresh(true);
+	}
+
+	recentEvents(name: string): { ts: number; label: string }[] {
+		return this.memberEvents.get(name.toLowerCase()) ?? [];
+	}
+
+	private recordEvent(name: string, label: string): void {
+		const key = name.toLowerCase();
+		const list = this.memberEvents.get(key) ?? [];
+		const clean = clip(label.replace(/\s+/g, " "), 120);
+		if (!clean) return;
+		const last = list[list.length - 1];
+		if (last && last.label === clean && Date.now() - last.ts < 1500) return;
+		list.push({ ts: nowTs(), label: clean });
+		if (list.length > 16) list.splice(0, list.length - 16);
+		this.memberEvents.set(key, list);
 	}
 
 	member(name: string | undefined): SwarmMember | undefined {
@@ -190,7 +235,11 @@ export class SwarmManager {
 			const working = meta.members.filter((m) => m.state === "working").length;
 			const last = this.posts[this.posts.length - 1];
 			const bits = memberBits(meta.members);
+			const elapsed = duration(Date.now() - meta.createdAt);
+			const budget = duration(meta.monitor.budgetMs ?? DEFAULT_BUDGET_MS);
+			bits.push(`${elapsed}/${budget}`);
 			if (last) bits.push(`last @${last.from}`);
+			if (this.webUrl) bits.push(`web ${this.webUrl}`);
 			ctx.ui.setStatus("pi-swarm", `swarm ${working}/${meta.members.length}`);
 			ctx.ui.setWidget("pi-swarm", (tui: any, theme: any) => {
 				const Text = tui?.Text;
@@ -211,19 +260,52 @@ export class SwarmManager {
 		this.emit();
 	}
 
+	private schedulePoll(): void {
+		if (this.watchDebounce) return;
+		this.watchDebounce = setTimeout(() => {
+			this.watchDebounce = undefined;
+			this.poll();
+		}, 40);
+		this.watchDebounce.unref?.();
+	}
+
 	private startTimers(): void {
 		this.stopTimers();
-		this.syncTimer = setInterval(() => this.poll(), 700);
+		this.syncTimer = setInterval(() => this.poll(), 2500);
 		this.syncTimer.unref?.();
 		this.tickTimer = setInterval(() => this.tick(), 15_000);
 		this.tickTimer.unref?.();
+		const dir = this.store?.meta.dir;
+		if (dir && existsSync(dir)) {
+			try {
+				this.boardWatcher = watch(dir, (_event, filename) => {
+					if (!filename || String(filename) === "board.jsonl") this.schedulePoll();
+				});
+				this.boardWatcher.on("error", () => {
+					// Fallback timer continues polling if fs.watch errors.
+				});
+				this.boardWatcher.unref?.();
+			} catch {
+				// fs.watch is best-effort; fallback timer still covers polling.
+			}
+		}
 	}
 
 	private stopTimers(): void {
 		if (this.syncTimer) clearInterval(this.syncTimer);
 		if (this.tickTimer) clearInterval(this.tickTimer);
+		if (this.watchDebounce) clearTimeout(this.watchDebounce);
+		if (this.boardWatcher) {
+			try {
+				this.boardWatcher.close();
+			} catch {
+				// ignore
+			}
+		}
 		this.syncTimer = undefined;
 		this.tickTimer = undefined;
+		this.watchDebounce = undefined;
+		this.boardWatcher = undefined;
 		for (const entry of this.ringing.values()) clearTimeout(entry.timer);
 		this.ringing.clear();
 	}
@@ -389,6 +471,7 @@ export class SwarmManager {
 			brief: input.brief.trim(),
 			group: input.group?.trim() || undefined,
 			model: input.model?.trim() || undefined,
+			thinking: input.thinking?.trim() || undefined,
 			sessionId,
 			wakeMode: input.wakeMode ?? "mentions",
 			channels,
@@ -424,7 +507,18 @@ export class SwarmManager {
 
 	/** `name-1..name-k` in one call: `tasks[]` gives one brief per slice, `n` gives homogeneous copies. */
 	async addPool(
-		input: { name: string; brief: string; tasks?: string[]; n?: number; role?: MemberRole; model?: string; channels?: string[]; workspace?: "inherit" | "share" | "branch" },
+		input: {
+			name: string;
+			brief: string;
+			tasks?: string[];
+			n?: number;
+			role?: MemberRole;
+			model?: string;
+			thinking?: string;
+			channels?: string[];
+			workspace?: "inherit" | "share" | "branch";
+			fork?: string;
+		},
 		ctx?: AnyCtx,
 	): Promise<SwarmMember[]> {
 		const prefix = input.name.trim().replace(/^@/, "");
@@ -432,7 +526,16 @@ export class SwarmManager {
 		const count = Math.max(1, Math.min(12, Math.floor(tasks.length || input.n || 1)));
 		if (count === 1 && !tasks.length) {
 			const member = await this.addMember(
-				{ name: prefix, brief: input.brief, role: input.role, model: input.model, channels: input.channels, workspace: input.workspace },
+				{
+					name: prefix,
+					brief: input.brief,
+					role: input.role,
+					model: input.model,
+					thinking: input.thinking,
+					channels: input.channels,
+					workspace: input.workspace,
+					fork: input.fork,
+				},
 				ctx,
 			);
 			return [member];
@@ -449,9 +552,11 @@ export class SwarmManager {
 					brief,
 					role: input.role ?? "worker",
 					model: input.model,
+					thinking: input.thinking,
 					group: prefix,
 					channels: input.channels,
 					workspace: input.workspace,
+					fork: input.fork,
 				},
 				ctx,
 			);
@@ -504,22 +609,78 @@ export class SwarmManager {
 		return files[files.length - 1] ?? null;
 	}
 
-	async setModel(name: string, model: string): Promise<string> {
+	listModels(all = false): string {
+		const current = this.swarm?.model ?? (this.ctx?.model ? `${this.ctx.model.provider}/${this.ctx.model.id}` : undefined);
+		const found = new Set<string>();
+		if (current) found.add(current);
+		const reg = this.ctx?.modelRegistry;
+		try {
+			const raw =
+				(all ? reg?.getAll?.() : reg?.getAvailable?.()) ??
+				reg?.getAll?.() ??
+				reg?.getAvailable?.() ??
+				(Array.isArray(reg?.models) ? reg.models : undefined);
+			if (Array.isArray(raw)) {
+				for (const item of raw) {
+					if (typeof item === "string") found.add(item);
+					else if (item && typeof item === "object" && item.provider && item.id) found.add(`${item.provider}/${item.id}`);
+				}
+			}
+		} catch {
+			// registry inspection is best-effort
+		}
+		for (const m of this.swarm?.members ?? []) {
+			if (m.model) found.add(m.model);
+		}
+		const list = [...found];
+		const shown = all ? list : list.slice(0, 20);
+		if (!shown.length) return "No models reported by host; omit `model` on `add` to inherit the coordinator's current model.";
+		const header = `Available models (${shown.length}${!all && list.length > shown.length ? ` of ${list.length}; pass all:true for every model` : ""}):`;
+		const lines = shown.map((id) => `  - ${id}${id === current ? " (current swarm default)" : ""}`);
+		return `${header}\n${lines.join("\n")}`;
+	}
+
+	async setModel(name: string, model: string, reason?: string): Promise<string> {
 		const store = this.requireStore();
 		const member = store.member(name);
 		if (!member) throw new Error(`no swarm member named @${name}.`);
 		if (member.state === "killed") throw new Error(`@${member.name} was killed and cannot be revived; add a new worker instead.`);
+		if (member.state === "working" || this.runs.has(member.name)) {
+			throw new Error(`@${member.name} is currently working; wait until it parks before switching its model.`);
+		}
 		member.model = model.trim() || undefined;
+		delete member.error;
 		store.save();
-		store.append({
+		const why = reason?.trim() ? ` (${reason.trim()})` : "";
+		const target = member.model ?? "the swarm model";
+		const added = store.append({
 			from: "coordinator",
 			kind: "status",
 			channel: member.homeChannel,
-			text: `@${member.name} now runs on ${member.model ?? "the swarm model"}.`,
-			mentions: [],
+			text: `@${member.name} switched to model ${target}${why}. Resume any unfinished work on this model.`,
+			mentions: [member.name],
 		});
+		this.recordEvent(member.name, `model -> ${target}`);
+		this.route(added);
 		this.refresh(true);
-		return `@${member.name} now runs on ${member.model ?? "the swarm model"}.`;
+		this.drainRings();
+		return `@${member.name} now runs on ${target} and has been woken to resume.`;
+	}
+
+	async nudgeMember(name: string, note?: string): Promise<SwarmPost | null> {
+		const store = this.requireStore();
+		const member = store.member(name);
+		if (!member) throw new Error(`no swarm member named @${name}.`);
+		if (member.state === "killed") throw new Error(`@${member.name} was killed and cannot be woken.`);
+		const body = note?.trim()
+			? `@${member.name} ${note.trim()}`
+			: `@${member.name} status check — please report your current progress or resume your task.`;
+		return this.post("user", {
+			text: body,
+			channel: member.homeChannel,
+			to: member.name,
+			kind: "user",
+		});
 	}
 
 	async setTitle(title: string): Promise<string> {
@@ -587,7 +748,7 @@ export class SwarmManager {
 			const active = store.meta.channels.map((c) => `#${c.name}`).join(", ");
 			throw new Error(`#${channel} is not a channel of this swarm (active channels: ${active}).`);
 		}
-		if (from !== "coordinator") {
+		if (from !== "coordinator" && from !== "user") {
 			const last = this.lastPostAt.get(from.toLowerCase()) ?? 0;
 			if (Date.now() - last < MIN_POST_GAP_MS) throw new Error("posting too fast; slow down and retry");
 		}
@@ -647,7 +808,7 @@ export class SwarmManager {
 		const timer = setTimeout(() => {
 			this.ringing.delete(member.name);
 			void this.wake(member.name, reason);
-		}, 400);
+		}, 100);
 		timer.unref?.();
 		this.ringing.set(member.name, { timer, reason });
 	}
@@ -741,6 +902,7 @@ export class SwarmManager {
 		member.startedAt = nowTs();
 		member.waitSince = undefined;
 		member.activity = first ? "starting…" : `woken (${reason})`;
+		this.recordEvent(name, member.activity);
 		member.runs += 1;
 		member.pendingSeq = null;
 		delete member.error;
@@ -753,7 +915,7 @@ export class SwarmManager {
 			sessionId: member.sessionId,
 			prompt,
 			model: member.model ?? meta.model,
-			thinking: meta.thinking,
+			thinking: resolveWorkerThinking(member.thinking, meta.thinking),
 			extensionEntry: this.extensionEntry,
 			tools: WORKER_TOOLS,
 			env: {
@@ -765,6 +927,7 @@ export class SwarmManager {
 			onEvent: (event) => {
 				if (event.type === "tool_execution_start") {
 					member.activity = summarizeToolCall(String(event.toolName ?? ""), event.args);
+					this.recordEvent(name, member.activity);
 					this.emit();
 				}
 				if (event.type === "message_end") {
@@ -788,6 +951,7 @@ export class SwarmManager {
 		member.waitSince = nowTs();
 		member.lastReadSeq = Math.max(member.lastReadSeq, delivered);
 		member.activity = "sleeping";
+		this.recordEvent(name, result.error && !result.aborted ? `error: ${clip(result.error, 80)}` : "parked");
 		addUsageInto(member.usage, result.usage);
 
 		const text = result.finalText.trim();
@@ -818,6 +982,11 @@ export class SwarmManager {
 		store.save();
 		const fresh = store.sync();
 		if (fresh.length) this.route(fresh);
+		// Suppress stale pendingSeq if the worker already posted after that seq during this turn.
+		if (member.pendingSeq !== null && member.lastPost !== undefined && member.lastPost >= member.pendingSeq) {
+			member.pendingSeq = null;
+			store.save();
+		}
 		this.refresh(true);
 		this.drainRings();
 	}

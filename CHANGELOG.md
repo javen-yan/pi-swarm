@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### AGY Parity & Orchestration
+- Added `swarm{action:"models"}` to list available models from the host registry.
+- `swarm{action:"model"}` now enforces switching parked/stopped members and automatically wakes them to resume unfinished work.
+- `addPool` now forwards `fork` so pooled/sharded workers can start warm.
+- Added in-memory per-member recent tool activity ring buffer (`recentEvents`), `nudgeMember()`, and exempted `@user` posts from worker rate limiting.
+
+### Dual-Track UI (`/swarm-ui` & `/swarm-web`)
+- Extracted shared `SwarmSnapshot` ViewModel (`src/ui-model.ts`) with Overview, Work Groups, budget progress, `[done]` milestones, artifact/screenshot extraction, and communication graph computation.
+- Refactored `/swarm-ui` into a 4-view (`Overview`, `Board`, `Members`, `Timeline`) responsive Master-Detail TUI console with `#channel` & alert filtering, inline compose (`p`/`r`), member actions (`w` wake, `m` land, `x` kill, `S` stop), synced Timeline replay preview, and fixed `Members` scroll reveal.
+- Added zero-dependency `/swarm-web` local HTTP + SSE dashboard (`127.0.0.1` + per-session token) featuring Overview cards, artifact/screenshot lightbox gallery, live Board with compose bar, Member Inspector, and interactive SVG communication graph with Replay scrubber.
+
 ## [0.0.1] - 2026-12-02
 
 First release, built on the model Antigravity's native swarm uses. Swarms written by earlier

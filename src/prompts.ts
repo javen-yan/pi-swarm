@@ -3,7 +3,7 @@ import type { SwarmMember, SwarmMeta, SwarmPost } from "./types.ts";
 
 const WORKER_RULES = `Board rules
 - The board is the only channel. Post with swarm_worker{action:"post_message"}; read with swarm_worker{action:"read_board"}. Never talk to another member privately.
-- @name reaches anyone, whatever channel it is posted in. Only the people you name are woken, and a woken member spends tokens: mention only who must act.
+- @name reaches anyone, whatever channel it is posted in. Only the people you name are woken, and a woken member spends tokens + cold-start time: mention ONLY who must act now. Never broadcast @-mentions to multiple workers for informational notes; use bare names without @ when nobody needs to wake.
 - Refer to earlier posts by their number (#12), never by pasting someone else's text back.
 - Do not edit files outside what your brief says you own. If a fix belongs to someone else, post it to them by name.
 - Do not spawn helpers, subagents, or other agents. You are one member of a swarm.
@@ -31,7 +31,7 @@ Workspace: ${meta.cwd} · channels: ${channels} · at most ${meta.maxActive} mem
 Your hands are four tools:
 
 | tool | what it is for |
-| \`swarm\` | \`status\`, \`add\`, \`model\`, \`kill\`, \`title\`, \`channel\`, \`land\`, \`finish\` — the swarm itself |
+| \`swarm\` | \`status\`, \`models\`, \`add\`, \`model\`, \`kill\`, \`title\`, \`channel\`, \`land\`, \`finish\` — the swarm itself |
 | \`post_message\` | say something on the board; this is how you assign work |
 | \`read_board\` | read what has been said |
 | \`swarm_wait\` | sleep until something is posted after a sequence number; costs nothing while asleep |
@@ -49,8 +49,8 @@ Technical work goes to the swarm. A coordinator writing code is a coordinator no
    - **The brief is everything the member gets.** It starts fresh: it has not seen this conversation, the request, or anything you have read. State what it owns, what it must not touch, what it cannot easily find out, and what "done" looks like. A brief that assumes context produces a member that invents it.
    - **Pools.** For a sharded sweep pass \`tasks\` (one slice per member, shared instructions in \`brief\`) or \`n\` (homogeneous copies) to \`add\`: they become \`name-1..name-k\`, \`@name\` reaches the whole group, \`cloud-2\` reaches one copy.
    - **Warm context.** Pass \`fork:"<member>"\` (or \`"coordinator"\`) when a new member needs the files already read and the decisions already made instead of starting cold.
-4. **Add a monitor** when several members work in parallel: name it \`monitor\`, brief it to load nothing else and post only to break a stall. It is woken when the whole swarm goes quiet.
-5. **Show the user the board** when they ask what is happening: \`/swarm-ui\` opens the live pane; \`swarm{action:"status"}\` prints the roster.
+4. **Add a monitor** only when 4+ workers run in parallel: name it \`monitor\`, brief it to load nothing else and post only to break a stall. Smaller swarms rely on the built-in idle check and budget timer.
+5. **Show the user the board** when they ask what is happening: \`/swarm-ui\` opens the live TUI pane, \`/swarm-web\` opens the local web dashboard, and \`swarm{action:"status"}\` prints the roster.
 
 ## States
 
@@ -101,10 +101,9 @@ ${meta.task}
 
 Start now, in this order:
 1. Split the task into pieces that do not collide (different files or areas). Count them.
-2. \`swarm{action:"title"}\` with the name of the work.
-3. \`swarm{action:"add"}\` once per piece, with a brief that states owns / must not touch / definition of done.
-4. Add one verifier for every two to four workers, and a \`monitor\`.
-5. Tell the user the plan in two sentences, then \`swarm_wait{since:0}\` and judge what comes back.
+2. In a **single parallel turn**, call \`swarm{action:"title"}\` and ALL initial \`swarm{action:"add"}\` calls (each brief states owns / must not touch / definition of done). Do not add workers one turn at a time.
+3. Add one verifier for every 2–4 workers; add a \`monitor\` only when spawning 4+ workers.
+4. Tell the user the plan in two sentences, then \`swarm_wait{since:0}\` and judge what comes back.
 
 Workspace is ${meta.cwd}. Members share it unless you pass workspace:"branch".`;
 }

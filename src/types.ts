@@ -72,6 +72,7 @@ export interface SwarmMember {
 	brief: string;
 	group?: string;
 	model?: string;
+	thinking?: string;
 	state: MemberState;
 	/** pi session id used to resume this member's conversation on every wake. */
 	sessionId: string;

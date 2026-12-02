@@ -24,18 +24,21 @@ export function registerCoordinatorTools(pi: any, manager: SwarmManager): void {
 		label: "Swarm",
 		description:
 			"The swarm itself. `status` prints the roster (member / state / parked on / last post) and the board head. " +
+			"`models` lists available models to pick from. " +
 			"`add` hires a member and posts its public brief; pass `tasks` or `n` to spawn name-1..name-k in one call, `fork` to start it from a warm conversation. " +
-			"`model` pins a member's model, `kill` retires one for good, `title` names the swarm, `channel` creates a work-area channel, " +
+			"`model` switches a parked member's model and wakes it to resume, `kill` retires one for good, `title` names the swarm, `channel` creates a work-area channel, " +
 			"`land` merges a member's working copy back, `finish` closes the swarm with a summary.",
 		parameters: Type.Object({
 			action: Type.Union(
-				["status", "add", "model", "kill", "title", "channel", "land", "finish"].map((a) => Type.Literal(a)),
+				["status", "models", "add", "model", "kill", "title", "channel", "land", "finish"].map((a) => Type.Literal(a)),
 				{ description: "What to do with the swarm." },
 			),
+			all: Type.Optional(Type.Boolean({ description: "models: list every available model, not just the top 20." })),
 			name: Type.Optional(Type.String({ description: "Member handle without @. For `channel`, the channel name. For `model`/`kill`/`land`, who." })),
 			brief: Type.Optional(Type.String({ description: "add: the public brief — what it owns, what it must not touch, what done means." })),
 			role: Type.Optional(Type.Union(ROLES.map((r) => Type.Literal(r)))),
 			model: Type.Optional(Type.String({ description: "add/model: model id override, e.g. provider/model. Defaults to the swarm model." })),
+			thinking: Type.Optional(Type.String({ description: "add: thinking level override (off|minimal|low|medium|high). Defaults to medium when coordinator runs high." })),
 			tasks: Type.Optional(Type.Array(Type.String(), { description: "add: one slice per member; the members become name-1..name-k." })),
 			n: Type.Optional(Type.Number({ description: "add: how many homogeneous copies of one brief." })),
 			channels: Type.Optional(Type.Array(Type.String(), { description: "add: channels the member reads; its first one is where its posts land." })),
@@ -56,6 +59,8 @@ export function registerCoordinatorTools(pi: any, manager: SwarmManager): void {
 					return text(`${manager.statusText()}\n\nNewest board:\n${manager.digest(Math.max(0, manager.head - 8), 8)}`, {
 						head: manager.head,
 					});
+				case "models":
+					return text(manager.listModels(Boolean(params.all)), {});
 				case "add": {
 					const name = String(params.name ?? "").trim();
 					if (!name) throw new Error("add needs a name.");
@@ -70,8 +75,10 @@ export function registerCoordinatorTools(pi: any, manager: SwarmManager): void {
 									n: params.n,
 									role: params.role as MemberRole | undefined,
 									model: params.model,
+									thinking: params.thinking,
 									channels: params.channels,
 									workspace: params.workspace,
+									fork: params.fork,
 								},
 								ctx,
 							)
@@ -82,6 +89,7 @@ export function registerCoordinatorTools(pi: any, manager: SwarmManager): void {
 										brief: String(params.brief),
 										role: params.role as MemberRole | undefined,
 										model: params.model,
+										thinking: params.thinking,
 										channels: params.channels,
 										wakeMode: params.wake_mode as WakeMode | undefined,
 										workspace: params.workspace,
@@ -99,7 +107,7 @@ export function registerCoordinatorTools(pi: any, manager: SwarmManager): void {
 				}
 				case "model": {
 					if (!params.name || !params.model) throw new Error("model needs name and model.");
-					return text(await manager.setModel(String(params.name), String(params.model)), {});
+					return text(await manager.setModel(String(params.name), String(params.model), params.reason), {});
 				}
 				case "title":
 					return text(await manager.setTitle(String(params.title ?? params.name ?? "")), {});

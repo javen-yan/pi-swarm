@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#070a10" />
+<title>坦克大战 · Tank Battle</title>
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <h1 id="title">坦克大战</h1>
+    <p id="hint">
+      <span class="hint-desktop">方向键 / WASD 移动 · 空格 开火（可按住连发） · P 暂停 · M 静音 · R 重开</span>
+      <span class="hint-touch">十字键移动 · 开火按钮射击 · 暂停 / 开始 / 静音见右侧</span>
+    </p>
+  </header>
+
+  <main id="stage">
+    <div id="screen">
+      <canvas id="game" width="832" height="832" role="img"
+              aria-label="坦克大战游戏画面，832×832 像素战场">坦克大战需要支持 canvas 的浏览器。</canvas>
+    </div>
+  </main>
+
+  <aside id="hud" aria-label="战况面板"></aside>
+
+  <!-- On-screen pad. Dispatches the tank-control contract only; input.js owns the mapping. -->
+  <div id="touch" role="group" aria-label="触屏操作">
+    <div id="dpad">
+      <button type="button" class="pad" data-action="up" aria-label="向上移动">▲</button>
+      <button type="button" class="pad" data-action="left" aria-label="向左移动">◀</button>
+      <span class="pad-hub" aria-hidden="true"></span>
+      <button type="button" class="pad" data-action="right" aria-label="向右移动">▶</button>
+      <button type="button" class="pad" data-action="down" aria-label="向下移动">▼</button>
+    </div>
+    <div id="sysbtns">
+      <button type="button" class="sysbtn" data-action="pause" data-tap>暂停</button>
+      <button type="button" class="sysbtn" data-action="start" data-tap>开始</button>
+      <button type="button" class="sysbtn" data-action="mute" data-tap>静音</button>
+    </div>
+    <button type="button" id="btn-fire" data-action="fire">开火</button>
+  </div>
+</div>
+
+<script type="module">
+  // Touch pad → `tank-control` CustomEvent contract.
+  //   press  : { action, down: true }     release: { action, down: false }
+  //   tap buttons (pause/start/mute) fire down:true once.
+  // Nothing here touches game.keys / game.pressed — src/input.js owns that mapping.
+  (() => {
+    const pad = document.getElementById('touch');
+    if (!pad) return;
+
+    const send = (action, down) => {
+      window.dispatchEvent(new CustomEvent('tank-control', { detail: { action, down } }));
+    };
+
+    const held = new Map(); // pointerId → action
+
+    pad.addEventListener('pointerdown', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
+      if (!btn) return;
+      e.preventDefault(); // no scroll / no synthetic click / no text selection
+
+      const action = btn.dataset.action;
+
+      if (btn.hasAttribute('data-tap')) {
+        btn.classList.add('is-down');
+        setTimeout(() => btn.classList.remove('is-down'), 140);
+        send(action, true);
+        return;
+      }
+
+      if (held.has(e.pointerId)) return;
+      held.set(e.pointerId, action);
+      btn.classList.add('is-down');
+      try { btn.setPointerCapture(e.pointerId); } catch { /* older engines */ }
+      send(action, true);
+    }, { passive: false });
+
+    const release = (e) => {
+      const action = held.get(e.pointerId);
+      if (action == null) return; // already released (pointerup then lostpointercapture)
+      held.delete(e.pointerId);
+      const btn = pad.querySelector(`button[data-action="${action}"]`);
+      if (btn) btn.classList.remove('is-down');
+      send(action, false);
+    };
+
+    pad.addEventListener('pointerup', release);
+    pad.addEventListener('pointercancel', release);
+    pad.addEventListener('lostpointercapture', release); // safety net if capture is lost
+    pad.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Losing the window mid-press must not leave a direction stuck down.
+    window.addEventListener('blur', () => {
+      for (const action of held.values()) {
+        const btn = pad.querySelector(`button[data-action="${action}"]`);
+        if (btn) btn.classList.remove('is-down');
+        send(action, false);
+      }
+      held.clear();
+    });
+  })();
+</script>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

@@ -1,13 +1,22 @@
 import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { SwarmManager } from "./manager.ts";
-import type { SwarmMember, SwarmPost } from "./types.ts";
+import { duration, type SwarmManager } from "./manager.ts";
+import { MAIN } from "./store.ts";
+import type { SwarmMember } from "./types.ts";
+import {
+	buildSwarmSnapshot,
+	computeGraph,
+	type MemberSnapshot,
+	type PostSnapshot,
+	type SwarmSnapshot,
+} from "./ui-model.ts";
 
-type Tab = "board" | "members" | "graph";
+type Tab = "overview" | "board" | "members" | "timeline";
 
 const TABS: { id: Tab; label: string }[] = [
-	{ id: "board", label: "Board" },
-	{ id: "members", label: "Members" },
-	{ id: "graph", label: "Graph" },
+	{ id: "overview", label: "1 Overview" },
+	{ id: "board", label: "2 Board" },
+	{ id: "members", label: "3 Members" },
+	{ id: "timeline", label: "4 Timeline" },
 ];
 
 /**
@@ -19,21 +28,20 @@ function sizeEnv(name: string, fallback: string): string {
 	return raw && /^\d+(?:\.\d+)?%?$/.test(raw) ? raw : fallback;
 }
 
-const OVERLAY_WIDTH = sizeEnv("PI_SWARM_UI_WIDTH", "84%");
-const OVERLAY_HEIGHT = sizeEnv("PI_SWARM_UI_HEIGHT", "80%");
-const HEIGHT_RATIO = OVERLAY_HEIGHT.endsWith("%") ? Number.parseFloat(OVERLAY_HEIGHT) / 100 : 0.8;
+const OVERLAY_WIDTH = sizeEnv("PI_SWARM_UI_WIDTH", "88%");
+const OVERLAY_HEIGHT = sizeEnv("PI_SWARM_UI_HEIGHT", "84%");
+const HEIGHT_RATIO = OVERLAY_HEIGHT.endsWith("%") ? Number.parseFloat(OVERLAY_HEIGHT) / 100 : 0.84;
 
 export const SWARM_OVERLAY = {
 	anchor: "center",
 	width: OVERLAY_WIDTH,
 	maxHeight: OVERLAY_HEIGHT,
 	margin: 1,
-	// Below this the frame cannot show a header, a body line and the key hints at once.
 	visible: (width: number, height: number) => width >= 40 && height >= 12,
 } as const;
 
-/** Long board posts collapse to this many lines unless expanded. */
-const PREVIEW_LINES = 4;
+const PREVIEW_LINES = 3;
+const SPLIT_MIN_INNER = 104;
 
 const KIND_COLOR: Record<string, string> = {
 	task: "accent",
@@ -57,7 +65,6 @@ function clamp(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, value));
 }
 
-/** Pad or clip to an exact visible width. */
 function padTo(text: string, width: number): string {
 	const w = visibleWidth(text);
 	if (w === width) return text;
@@ -69,20 +76,6 @@ function rightAlign(text: string, width: number): string {
 	const w = visibleWidth(text);
 	if (w >= width) return truncateToWidth(text, width, "…");
 	return " ".repeat(width - w) + text;
-}
-
-/** Four states, four glyphs: `waiting` is parked, `stopped` is gone but revivable, `killed` is final. */
-function stateCell(state: SwarmMember["state"]): string {
-	switch (state) {
-		case "working":
-			return "working";
-		case "waiting":
-			return "parked";
-		case "stopped":
-			return "stopped";
-		default:
-			return "killed";
-	}
 }
 
 function stateGlyph(theme: any, state: SwarmMember["state"]): string {
@@ -118,14 +111,22 @@ function plural(n: number, one: string, many = `${one}s`): string {
 	return `${n} ${n === 1 ? one : many}`;
 }
 
-/** First `width` columns of a name, used for the graph abbreviations. */
-function shortName(name: string, width: number): string {
-	const clipped = truncateToWidth(name, width, "");
-	return clipped || name.slice(0, 1);
+function progressBar(theme: any, percent: number, width: number, over = false): string {
+	const filled = clamp(Math.round((percent / 100) * width), 0, width);
+	const color = over ? "error" : percent >= 80 ? "warning" : "accent";
+	return theme.fg(color, "━".repeat(filled)) + theme.fg("borderMuted", "─".repeat(width - filled));
+}
+
+function highlightInline(theme: any, line: string): string {
+	return line
+		.replace(/\[done\]/gi, (m) => theme.fg("success", theme.bold(m)))
+		.replace(/\[stall\]/gi, (m) => theme.fg("warning", theme.bold(m)))
+		.replace(/(^|[\s([{])(@[A-Za-z0-9_.-]+)/g, (_all, pre, tok) => `${pre}${theme.fg("accent", tok)}`)
+		.replace(/(^|[\s([{])(#[A-Za-z0-9_.-]+)/g, (_all, pre, tok) => `${pre}${theme.fg("mdLink", tok)}`);
 }
 
 interface Block {
-	post: SwarmPost;
+	key: string | number;
 	start: number;
 	height: number;
 }
@@ -136,22 +137,33 @@ interface Layout {
 	bodyHeight: number;
 	bodyLines: number;
 	offset: number;
+	leftWidth: number;
 	tabHits: { tab: Tab; start: number; end: number }[];
 	blockAt: (number | undefined)[];
 	memberAt: (string | undefined)[];
 }
 
+type ConfirmAction =
+	| { kind: "kill"; member: string }
+	| { kind: "land"; member: string; branch: string }
+	| { kind: "stop" };
+
 export class SwarmPane {
 	private tab: Tab = "board";
 	private offset = 0;
 	private follow = true;
-	private filter: string | undefined;
-	private cursor = -1; // graph replay: -1 = live
+	private memberFilter: string | undefined;
+	private channelFilter: string | undefined;
+	private alertsOnly = false;
+	private cursor = -1; // timeline replay: -1 = live
 	private selectedPost: number | undefined;
 	private expanded = new Set<number>();
 	private selectedMember: string | undefined;
-	private reveal = true; // scroll the selection into view on next render
+	private reveal = true;
 	private playTimer?: NodeJS.Timeout;
+	private toast?: { text: string; tone: "info" | "error"; until: number };
+	private compose?: { channel: string; text: string };
+	private confirm?: ConfirmAction;
 	private unsubscribe: () => void;
 	private layout?: Layout;
 
@@ -161,6 +173,7 @@ export class SwarmPane {
 		private theme: any,
 		_keybindings: any,
 		private done: (value?: string) => void,
+		private onOpenWeb?: () => Promise<string>,
 	) {
 		this.unsubscribe = manager.onChange(() => {
 			this.invalidate();
@@ -183,19 +196,90 @@ export class SwarmPane {
 		this.done("closed");
 	}
 
+	private notify(text: string, tone: "info" | "error" = "info"): void {
+		this.toast = { text, tone, until: Date.now() + 4500 };
+		this.redraw();
+	}
+
 	// -------------------------------------------------------------------- input
 
 	handleInput(data: string): void {
 		const is = (id: string) => matchesKey(data, id as never);
+
+		// Inline confirmation bar intercepts input first.
+		if (this.confirm) {
+			if (data === "y" || data === "Y" || is("enter") || is("return")) {
+				const pending = this.confirm;
+				this.confirm = undefined;
+				void this.runConfirmed(pending);
+				return;
+			}
+			if (data === "n" || data === "N" || is("escape") || is("esc") || is("ctrl+c")) {
+				this.confirm = undefined;
+				this.notify("Cancelled.");
+				return;
+			}
+			return;
+		}
+
+		// Inline compose bar intercepts input next.
+		if (this.compose) {
+			if (is("escape") || is("esc") || is("ctrl+c")) {
+				this.compose = undefined;
+				return this.redraw();
+			}
+			if (is("enter") || is("return")) {
+				const draft = this.compose;
+				this.compose = undefined;
+				void this.submitCompose(draft);
+				return;
+			}
+			if (is("backspace") || data === "\x7f" || data === "\b") {
+				this.compose.text = this.compose.text.slice(0, -1);
+				return this.redraw();
+			}
+			if (data === "\x15") {
+				// Ctrl+U clears line
+				this.compose.text = "";
+				return this.redraw();
+			}
+			// Append printable text (including pasted chunks).
+			if (data && !data.startsWith("\x1b") && data >= " ") {
+				this.compose.text += data.replace(/[\r\n]+/g, " ");
+				return this.redraw();
+			}
+			return;
+		}
 
 		if (is("escape") || is("esc") || is("ctrl+c") || data === "q") return this.close();
 
 		if (is("tab")) return this.setTab(TABS[(TABS.findIndex((t) => t.id === this.tab) + 1) % TABS.length].id);
 		if (is("shift+tab"))
 			return this.setTab(TABS[(TABS.findIndex((t) => t.id === this.tab) + TABS.length - 1) % TABS.length].id);
-		if (data === "1") return this.setTab("board");
-		if (data === "2") return this.setTab("members");
-		if (data === "3") return this.setTab("graph");
+		if (data === "1") return this.setTab("overview");
+		if (data === "2") return this.setTab("board");
+		if (data === "3") return this.setTab("members");
+		if (data === "4") return this.setTab("timeline");
+
+		if (data === "W" && this.onOpenWeb) {
+			void this.onOpenWeb()
+				.then((url) => this.notify(`Web dashboard: ${url}`))
+				.catch((err) => this.notify(err instanceof Error ? err.message : String(err), "error"));
+			return;
+		}
+
+		if (data === "S" && this.manager.active) {
+			this.confirm = { kind: "stop" };
+			return this.redraw();
+		}
+
+		if (data === "p" || data === "r") return this.openCompose(data === "r");
+
+		if (this.tab === "members") {
+			if (data === "w") return void this.nudgeSelected();
+			if (data === "x") return this.promptKillSelected();
+			if (data === "m") return this.promptLandSelected();
+		}
 
 		if (data === "f") {
 			this.follow = !this.follow;
@@ -205,7 +289,7 @@ export class SwarmPane {
 		if (data === "g") return this.jump("start");
 		if (data === "G") return this.jump("end");
 
-		if (this.tab === "graph") {
+		if (this.tab === "timeline") {
 			if (is("left") || data === "h") return this.stepCursor(-1);
 			if (is("right") || data === "l") return this.stepCursor(1);
 			if (is("space") || data === " ") return this.togglePlay();
@@ -216,7 +300,22 @@ export class SwarmPane {
 			}
 		}
 
-		if (data === "/") return this.cycleFilter();
+		if (data === "/") return this.cycleMemberFilter();
+		if (data === "c" || data === "#") return this.cycleChannelFilter();
+		if (data === "e") {
+			this.alertsOnly = !this.alertsOnly;
+			this.follow = true;
+			this.reveal = true;
+			return this.redraw();
+		}
+		if (data === "0") {
+			this.memberFilter = undefined;
+			this.channelFilter = undefined;
+			this.alertsOnly = false;
+			this.follow = true;
+			this.reveal = true;
+			return this.redraw();
+		}
 
 		if (is("up") || data === "k") return this.move(-1);
 		if (is("down") || data === "j") return this.move(1);
@@ -228,6 +327,7 @@ export class SwarmPane {
 	}
 
 	handleMouse(event: any): any {
+		if (this.compose || this.confirm) return undefined;
 		if (event.type === "wheel") {
 			const delta = Number(event.wheelDelta ?? 0);
 			if (!delta) return { handled: true };
@@ -241,7 +341,6 @@ export class SwarmPane {
 		const x = Number(event.x ?? 0);
 		const y = Number(event.y ?? 0);
 
-		// Tab bar lives on the separator line.
 		if (y === 2) {
 			const hit = layout.tabHits.find((h) => x >= h.start && x < h.end);
 			if (!hit) return undefined;
@@ -251,27 +350,115 @@ export class SwarmPane {
 
 		const row = y - layout.bodyTop;
 		if (row < 0 || row >= layout.bodyHeight) return undefined;
+		if (layout.leftWidth && x > layout.leftWidth + 1) return undefined;
 		const bodyLine = layout.offset + row;
 
 		if (this.tab === "members") {
 			const name = layout.memberAt[bodyLine];
 			if (!name) return undefined;
-			this.selectedMember = name;
-			this.filter = name;
-			this.follow = true;
-			this.reveal = true;
-			this.setTab("board");
+			if (this.selectedMember === name) {
+				this.memberFilter = name;
+				this.follow = true;
+				this.reveal = true;
+				this.setTab("board");
+			} else {
+				this.selectedMember = name;
+				this.reveal = true;
+				this.redraw();
+			}
 			return { handled: true };
 		}
 
 		if (this.tab !== "board") return undefined;
 		const block = layout.blockAt[bodyLine];
 		if (block === undefined) return undefined;
-		const post = this.filteredPosts()[block];
+		const snap = buildSwarmSnapshot(this.manager);
+		const post = this.filteredPosts(snap.posts)[block];
 		if (!post) return undefined;
 		this.selectedPost = post.seq;
 		this.toggleExpanded(post.seq);
 		return { handled: true };
+	}
+
+	private openCompose(reply: boolean): void {
+		if (!this.manager.swarm) return this.notify("No active swarm.", "error");
+		const channel = this.channelFilter ?? MAIN;
+		let prefix = "";
+		if (reply) {
+			if (this.tab === "members" && this.selectedMember) {
+				prefix = `@${this.selectedMember} `;
+			} else if (this.tab === "board" && this.selectedPost !== undefined) {
+				const target = this.manager.posts.find((p) => p.seq === this.selectedPost);
+				if (target && target.from !== "user") prefix = `@${target.from} `;
+			}
+		} else if (this.tab === "members" && this.selectedMember) {
+			prefix = `@${this.selectedMember} `;
+		}
+		this.compose = { channel, text: prefix };
+		this.redraw();
+	}
+
+	private async submitCompose(draft: { channel: string; text: string }): Promise<void> {
+		const body = draft.text.trim();
+		if (!body) return this.redraw();
+		try {
+			const post = await this.manager.post("user", {
+				text: body,
+				channel: draft.channel,
+				kind: "user",
+			});
+			if (post) {
+				this.selectedPost = post.seq;
+				this.follow = true;
+				this.reveal = true;
+				this.notify(`Posted #${post.seq} in #${post.channel}`);
+			}
+		} catch (err) {
+			this.notify(err instanceof Error ? err.message : String(err), "error");
+		}
+	}
+
+	private async nudgeSelected(): Promise<void> {
+		if (!this.selectedMember) return;
+		try {
+			const post = await this.manager.nudgeMember(this.selectedMember);
+			this.notify(post ? `Woke @${this.selectedMember} (#${post.seq})` : `Nudged @${this.selectedMember}`);
+		} catch (err) {
+			this.notify(err instanceof Error ? err.message : String(err), "error");
+		}
+	}
+
+	private promptKillSelected(): void {
+		if (!this.selectedMember) return;
+		const member = this.manager.member(this.selectedMember);
+		if (!member || member.state === "killed") return this.notify(`@${this.selectedMember} is already killed.`, "error");
+		this.confirm = { kind: "kill", member: member.name };
+		this.redraw();
+	}
+
+	private promptLandSelected(): void {
+		if (!this.selectedMember) return;
+		const member = this.manager.member(this.selectedMember);
+		if (!member?.branch || !member.worktree) return this.notify(`@${this.selectedMember} has no worktree to land.`, "error");
+		this.confirm = { kind: "land", member: member.name, branch: member.branch };
+		this.redraw();
+	}
+
+	private async runConfirmed(action: ConfirmAction): Promise<void> {
+		try {
+			if (action.kind === "kill") {
+				const msg = await this.manager.removeMember(action.member, "killed from /swarm-ui");
+				this.notify(msg);
+			} else if (action.kind === "land") {
+				const msg = await this.manager.land(action.member);
+				this.notify(msg, msg.includes("failed") ? "error" : "info");
+			} else {
+				const msg = await this.manager.stop("stopped from /swarm-ui");
+				this.notify(msg);
+			}
+		} catch (err) {
+			this.notify(err instanceof Error ? err.message : String(err), "error");
+		}
 	}
 
 	private redraw(): void {
@@ -282,7 +469,7 @@ export class SwarmPane {
 	private setTab(tab: Tab): void {
 		this.tab = tab;
 		this.offset = 0;
-		this.follow = true;
+		this.follow = tab === "board";
 		this.reveal = true;
 		if (tab === "members" && this.selectedMember === undefined) {
 			this.selectedMember = this.manager.swarm?.members[0]?.name;
@@ -303,12 +490,13 @@ export class SwarmPane {
 
 	private move(delta: number): void {
 		if (this.tab === "members") return this.moveMember(delta);
-		if (this.tab === "graph") return this.scrollBy(delta);
+		if (this.tab === "overview" || this.tab === "timeline") return this.scrollBy(delta);
 		return this.movePost(delta);
 	}
 
 	private movePost(delta: number): void {
-		const posts = this.filteredPosts();
+		const snap = buildSwarmSnapshot(this.manager);
+		const posts = this.filteredPosts(snap.posts);
 		if (!posts.length) return;
 		const index = posts.findIndex((p) => p.seq === this.selectedPost);
 		const next = index < 0 ? (delta > 0 ? 0 : posts.length - 1) : clamp(index + delta, 0, posts.length - 1);
@@ -318,27 +506,43 @@ export class SwarmPane {
 		this.redraw();
 	}
 
+	private orderedMembers(members: MemberSnapshot[]): MemberSnapshot[] {
+		const rank: Record<SwarmMember["state"], number> = { working: 0, waiting: 1, stopped: 2, killed: 3 };
+		return [...members].sort((a, b) => rank[a.state] - rank[b.state]);
+	}
+
 	private moveMember(delta: number): void {
-		const members = this.manager.swarm?.members ?? [];
+		const snap = buildSwarmSnapshot(this.manager);
+		const members = this.orderedMembers(snap.members);
 		if (!members.length) return;
 		const index = members.findIndex((m) => m.name === this.selectedMember);
 		const next = index < 0 ? (delta > 0 ? 0 : members.length - 1) : clamp(index + delta, 0, members.length - 1);
 		this.selectedMember = members[next].name;
+		this.follow = false;
+		this.reveal = true;
 		this.redraw();
 	}
 
 	private jump(where: "start" | "end"): void {
+		const snap = buildSwarmSnapshot(this.manager);
 		if (this.tab === "members") {
-			const members = this.manager.swarm?.members ?? [];
-			if (members.length) this.selectedMember = (where === "start" ? members[0] : members[members.length - 1]).name;
+			const members = this.orderedMembers(snap.members);
+			if (members.length) {
+				this.selectedMember = (where === "start" ? members[0] : members[members.length - 1]).name;
+				this.reveal = true;
+			}
 			return this.redraw();
 		}
-		if (this.tab === "graph") {
+		if (this.tab === "timeline") {
 			this.cursor = where === "start" ? 0 : -1;
 			this.stopPlay();
 			return this.redraw();
 		}
-		const posts = this.filteredPosts();
+		if (this.tab === "overview") {
+			this.offset = where === "start" ? 0 : 99999;
+			return this.redraw();
+		}
+		const posts = this.filteredPosts(snap.posts);
 		if (!posts.length) return;
 		this.selectedPost = (where === "start" ? posts[0] : posts[posts.length - 1]).seq;
 		this.follow = where === "end";
@@ -353,7 +557,7 @@ export class SwarmPane {
 			return;
 		}
 		if (this.tab === "members" && this.selectedMember) {
-			this.filter = this.selectedMember;
+			this.memberFilter = this.selectedMember;
 			this.follow = true;
 			this.reveal = true;
 			this.setTab("board");
@@ -367,22 +571,33 @@ export class SwarmPane {
 		this.redraw();
 	}
 
-	private cycleFilter(): void {
-		const names = ["coordinator", ...(this.manager.swarm?.members ?? []).map((m) => m.name)];
-		const index = this.filter ? names.findIndex((n) => n.toLowerCase() === this.filter?.toLowerCase()) : -1;
-		this.filter = index + 1 >= names.length ? undefined : names[index + 1];
+	private cycleMemberFilter(): void {
+		const names = ["coordinator", "user", ...(this.manager.swarm?.members ?? []).map((m) => m.name)];
+		const index = this.memberFilter ? names.findIndex((n) => n.toLowerCase() === this.memberFilter?.toLowerCase()) : -1;
+		this.memberFilter = index + 1 >= names.length ? undefined : names[index + 1];
 		this.follow = true;
 		this.offset = 0;
 		this.reveal = true;
 		this.redraw();
 	}
 
-	private totalPosts(): number {
-		return this.manager.posts.length;
+	private cycleChannelFilter(): void {
+		const channels = (this.manager.swarm?.channels ?? []).map((c) => c.name);
+		if (!channels.some((c) => c.toLowerCase() === MAIN)) channels.unshift(MAIN);
+		if (channels.length <= 1) {
+			this.channelFilter = undefined;
+			return this.notify("Only #main channel exists.");
+		}
+		const index = this.channelFilter ? channels.findIndex((c) => c.toLowerCase() === this.channelFilter?.toLowerCase()) : -1;
+		this.channelFilter = index + 1 >= channels.length ? undefined : channels[index + 1];
+		this.follow = true;
+		this.offset = 0;
+		this.reveal = true;
+		this.redraw();
 	}
 
 	private liveCursor(): number {
-		return this.totalPosts();
+		return this.manager.posts.length;
 	}
 
 	private stepCursor(delta: number): void {
@@ -399,7 +614,7 @@ export class SwarmPane {
 			if (this.cursor >= this.liveCursor()) return this.stopPlay();
 			this.cursor += 1;
 			this.redraw();
-		}, 350);
+		}, 450);
 		this.playTimer.unref?.();
 		this.redraw();
 	}
@@ -410,29 +625,37 @@ export class SwarmPane {
 		this.redraw();
 	}
 
-	private filteredPosts(): SwarmPost[] {
-		const posts = this.manager.posts;
-		if (!this.filter) return posts;
-		const needle = this.filter.toLowerCase();
-		return posts.filter((p) => p.from.toLowerCase() === needle || p.to.some((x) => x.toLowerCase() === needle));
+	private filteredPosts(posts: PostSnapshot[]): PostSnapshot[] {
+		return posts.filter((p) => {
+			if (this.channelFilter && p.channel.toLowerCase() !== this.channelFilter.toLowerCase()) return false;
+			if (this.alertsOnly && p.kind !== "error" && p.kind !== "question") return false;
+			if (this.memberFilter) {
+				const needle = this.memberFilter.toLowerCase();
+				if (p.from.toLowerCase() !== needle && !p.to.some((x) => x.toLowerCase() === needle)) return false;
+			}
+			return true;
+		});
 	}
 
 	// ------------------------------------------------------------------- render
 
 	render(width: number): string[] {
 		const termRows = Number(this.tui?.terminal?.rows ?? 40);
-		const height = Math.max(8, Math.min(Math.floor(termRows * HEIGHT_RATIO), termRows - 2));
-		const inner = Math.max(18, width - 2);
-		const bodyHeight = Math.max(1, height - 4);
+		const height = Math.max(10, Math.min(Math.floor(termRows * HEIGHT_RATIO), termRows - 2));
+		const inner = Math.max(20, width - 2);
+		const hasBottomBar = Boolean(this.compose || this.confirm || (this.toast && Date.now() < this.toast.until));
+		const bodyHeight = Math.max(1, height - (hasBottomBar ? 5 : 4));
 		const t = this.theme;
+		const snap = buildSwarmSnapshot(this.manager);
 
-		if (!this.manager.swarm) {
+		if (!snap.hasSwarm || !snap.meta) {
 			const body: string[] = [
 				"",
 				t.fg("muted", "  No swarm in this session."),
 				"",
 				`  ${t.fg("accent", "/swarm <task>")}  ${t.fg("muted", "start a swarm for a task")}`,
-				`  ${t.fg("accent", "/swarm-ui")}      ${t.fg("muted", "reopen this pane")}`,
+				`  ${t.fg("accent", "/swarm-ui")}      ${t.fg("muted", "reopen this TUI console")}`,
+				`  ${t.fg("accent", "/swarm-web")}     ${t.fg("muted", "open the local web dashboard")}`,
 				`  ${t.fg("accent", "/swarm-stop")}    ${t.fg("muted", "put the workers to sleep")}`,
 			];
 			while (body.length < bodyHeight) body.push("");
@@ -446,39 +669,65 @@ export class SwarmPane {
 			return lines.map((line) => truncateToWidth(line, width));
 		}
 
-		const body = this.buildBody(inner);
+		const isSplit = inner >= SPLIT_MIN_INNER && (this.tab === "board" || this.tab === "members");
+		const leftWidth = isSplit ? Math.floor(inner * (this.tab === "board" ? 0.56 : 0.48)) : inner;
+		const rightWidth = isSplit ? inner - leftWidth - 1 : 0;
 
-		// Scroll resolution happens before slicing, so follow stays anchored to live content.
+		const body = this.buildBody(snap, leftWidth, isSplit);
+
+		// Resolve scroll offset cleanly before slicing.
 		const maxOffset = Math.max(0, body.lines.length - bodyHeight);
 		if (this.follow) {
-			this.offset = this.tab === "board" ? maxOffset : 0;
+			this.offset = this.tab === "board" ? this.cleanBottomOffset(body, bodyHeight) : 0;
 		} else {
 			this.offset = clamp(this.offset, 0, maxOffset);
 		}
 		if (this.reveal) {
-			this.offset = this.tab === "board" ? this.revealOffset(body, bodyHeight) : 0;
+			if (this.tab === "board" && this.selectedPost !== undefined) {
+				this.offset = this.revealBlock(body.blocks, this.selectedPost, bodyHeight, body.lines.length);
+			} else if (this.tab === "members" && this.selectedMember !== undefined) {
+				this.offset = this.revealBlock(body.blocks, this.selectedMember, bodyHeight, body.lines.length);
+			}
 			this.reveal = false;
 		}
 
-		const visible = body.lines.slice(this.offset, this.offset + bodyHeight);
-		while (visible.length < bodyHeight) visible.push("");
+		const visibleLeft = body.lines.slice(this.offset, this.offset + bodyHeight);
+		while (visibleLeft.length < bodyHeight) visibleLeft.push("");
 
-		const meta = this.manager.swarm;
-		const state = this.tab === "graph" ? (this.cursor === -1 ? "live" : `replay ${this.cursor}/${this.liveCursor()}`) : this.scrollLabel(body.lines.length, bodyHeight);
+		const visibleRight = isSplit ? this.buildDetailPane(snap, rightWidth, bodyHeight) : [];
+
 		const tabs = this.tabBar();
+		const state =
+			this.tab === "timeline"
+				? this.cursor === -1
+					? "live"
+					: `replay #${this.cursor}/${this.liveCursor()}`
+				: this.scrollLabel(body.lines.length, bodyHeight);
 		const top = this.topBar(
 			inner,
-			`${t.fg("accent", "◎")} ${t.bold("swarm")} ${t.fg("dim", "·")} ${t.bold(meta.title)}`,
-			this.statusPill(meta.status),
+			`${t.fg("accent", "◎")} ${t.bold("swarm")} ${t.fg("dim", "·")} ${t.bold(snap.meta.title)}`,
+			this.statusPill(snap.meta.status),
 		);
-		const metrics = this.metricsLine(inner);
-		const sep = this.separator(inner, tabs.text, `${this.filterLabel()} ${t.fg("dim", "·")} ${this.followLabel()} ${t.fg("dim", "·")} ${t.fg("muted", state)}`);
+		const metrics = this.metricsLine(snap, inner);
+		const sep = this.separator(
+			inner,
+			tabs.text,
+			`${this.filterLabel()} ${t.fg("dim", "·")} ${this.followLabel()} ${t.fg("dim", "·")} ${t.fg("muted", state)}`,
+		);
 
 		const frame: string[] = [top, this.row(inner, metrics), sep];
-		for (let i = 0; i < visible.length; i++) {
+		const divider = t.fg("borderMuted", "│");
+		for (let i = 0; i < bodyHeight; i++) {
 			const offsetLine = this.offset + i;
 			const thumb = this.scrollThumb(offsetLine, body.lines.length, bodyHeight);
-			frame.push(this.row(inner, visible[i], thumb));
+			const content = isSplit
+				? `${padTo(visibleLeft[i], leftWidth)}${divider}${padTo(visibleRight[i] ?? "", rightWidth)}`
+				: visibleLeft[i];
+			frame.push(this.row(inner, content, thumb));
+		}
+
+		if (hasBottomBar) {
+			frame.push(this.row(inner, this.actionBar(inner)));
 		}
 		frame.push(this.bottomBar(inner, this.footerHint(inner)));
 
@@ -488,6 +737,7 @@ export class SwarmPane {
 			bodyHeight,
 			bodyLines: body.lines.length,
 			offset: this.offset,
+			leftWidth: isSplit ? leftWidth : 0,
 			tabHits: tabs.hits.map((h) => ({ ...h, start: h.start + 2, end: h.end + 2 })),
 			blockAt: body.blockAt,
 			memberAt: body.memberAt,
@@ -496,10 +746,20 @@ export class SwarmPane {
 		return frame.map((line) => truncateToWidth(line, width));
 	}
 
-	/** Keep the selection on screen without yanking a deliberately scrolled view. */
-	private revealOffset(body: { lines: string[]; blocks: Block[] }, bodyHeight: number): number {
+	/** Anchor follow mode to bottom without leaving a single stray wrapped line from an older post at top. */
+	private cleanBottomOffset(body: { lines: string[]; blocks: Block[] }, bodyHeight: number): number {
 		const maxOffset = Math.max(0, body.lines.length - bodyHeight);
-		const block = body.blocks.find((b) => b.post.seq === this.selectedPost);
+		if (!maxOffset || !body.blocks.length) return maxOffset;
+		const hit = body.blocks.find((b) => b.start < maxOffset && b.start + b.height > maxOffset);
+		if (hit && hit.start + hit.height - maxOffset <= 1) {
+			return clamp(hit.start + hit.height, 0, maxOffset);
+		}
+		return maxOffset;
+	}
+
+	private revealBlock(blocks: Block[], key: string | number, bodyHeight: number, totalLines: number): number {
+		const maxOffset = Math.max(0, totalLines - bodyHeight);
+		const block = blocks.find((b) => b.key === key);
 		if (!block) return clamp(this.offset, 0, maxOffset);
 		let offset = this.offset;
 		if (block.start < offset) offset = block.start;
@@ -507,6 +767,30 @@ export class SwarmPane {
 			offset = block.height >= bodyHeight ? block.start : block.start + block.height - bodyHeight;
 		}
 		return clamp(offset, 0, maxOffset);
+	}
+
+	private actionBar(inner: number): string {
+		const t = this.theme;
+		if (this.confirm) {
+			const msg =
+				this.confirm.kind === "kill"
+					? `Kill @${this.confirm.member} permanently?`
+					: this.confirm.kind === "land"
+						? `Land @${this.confirm.member} (${this.confirm.branch}) into workspace?`
+						: "Stop active swarm and park all workers?";
+			return padTo(`  ${t.fg("warning", t.bold("CONFIRM"))} ${msg} ${t.fg("accent", "[y/N]")}`, inner);
+		}
+		if (this.compose) {
+			const prefix = `  ${t.fg("accent", `Post #${this.compose.channel}`)} ${t.fg("dim", ">")} `;
+			const room = Math.max(10, inner - visibleWidth(prefix) - 2);
+			const text = this.compose.text.length > room ? this.compose.text.slice(-room) : this.compose.text;
+			return padTo(`${prefix}${text}${t.fg("accent", "▏")}`, inner);
+		}
+		if (this.toast && Date.now() < this.toast.until) {
+			const color = this.toast.tone === "error" ? "error" : "success";
+			return padTo(`  ${t.fg(color, "●")} ${truncateToWidth(this.toast.text, inner - 6, "…")}`, inner);
+		}
+		return padTo("", inner);
 	}
 
 	private scrollThumb(line: number, total: number, viewport: number): boolean {
@@ -526,7 +810,12 @@ export class SwarmPane {
 	}
 
 	private filterLabel(): string {
-		return this.filter ? `${this.theme.fg("muted", "filter")} ${this.theme.fg("accent", `@${this.filter}`)}` : `${this.theme.fg("muted", "all")}`;
+		const t = this.theme;
+		const parts: string[] = [];
+		if (this.channelFilter) parts.push(t.fg("mdLink", `#${this.channelFilter}`));
+		if (this.memberFilter) parts.push(t.fg("accent", `@${this.memberFilter}`));
+		if (this.alertsOnly) parts.push(t.fg("warning", "alerts"));
+		return parts.length ? parts.join(" ") : t.fg("muted", "all");
 	}
 
 	private followLabel(): string {
@@ -541,43 +830,43 @@ export class SwarmPane {
 		return t.fg("muted", "■ stopped");
 	}
 
-	private metricsLine(inner: number): string {
+	private metricsLine(snap: SwarmSnapshot, inner: number): string {
 		const t = this.theme;
-		const meta = this.manager.swarm;
-		if (!meta) return padTo("", inner);
-		const active = meta.members.filter((m) => m.state === "working").length;
-		const waiting = meta.members.filter((m) => m.state === "waiting").length;
-		const retired = meta.members.filter((m) => m.state === "killed").length;
-		const usage = this.manager.usage();
 		const dot = t.fg("borderMuted", " · ");
-
 		const parts: string[] = [];
 		const add = (part: string) => {
 			if (parts.length && visibleWidth(parts.join(dot)) + visibleWidth(dot) + visibleWidth(part) > inner - 2) return;
 			parts.push(part);
 		};
-		if (active) add(`${t.fg("success", "●")} ${t.bold(String(active))} ${t.fg("muted", "working")}`);
-		if (waiting) add(`${t.fg("muted", "○")} ${t.bold(String(waiting))} ${t.fg("muted", "parked")}`);
-		if (retired) add(`${t.fg("muted", "✕")} ${t.fg("muted", `${retired} killed`)}`);
-		add(`${t.fg("muted", "board")} ${t.bold(`#${this.totalPosts()}`)}`);
-		if (usage.input || usage.output) add(t.fg("muted", `↑${compact(usage.input)} ↓${compact(usage.output)}`));
-		if (usage.cost) add(t.fg("muted", money(usage.cost)));
-		if (this.manager.activeRuns) add(t.fg("warning", `${this.manager.activeRuns} running`));
+		if (snap.counts.working) add(`${t.fg("success", "●")} ${t.bold(String(snap.counts.working))} ${t.fg("muted", "working")}`);
+		if (snap.counts.parked) add(`${t.fg("muted", "○")} ${t.bold(String(snap.counts.parked))} ${t.fg("muted", "parked")}`);
+		if (snap.counts.stopped) add(`${t.fg("warning", "◐")} ${t.fg("warning", `${snap.counts.stopped} stopped`)}`);
+		if (snap.counts.killed) add(`${t.fg("muted", "✕")} ${t.fg("muted", `${snap.counts.killed} killed`)}`);
+		add(`${t.fg("muted", "board")} ${t.bold(`#${snap.counts.posts}`)}`);
+		if (snap.budget) {
+			const bColor = snap.budget.overBudget ? "error" : snap.budget.percent >= 80 ? "warning" : "muted";
+			add(t.fg(bColor, `${snap.budget.elapsedLabel}/${snap.budget.budgetLabel}`));
+		}
+		if (snap.usage.input || snap.usage.output) add(t.fg("muted", `↑${compact(snap.usage.input)} ↓${compact(snap.usage.output)}`));
+		if (snap.usage.cost) add(t.fg("muted", money(snap.usage.cost)));
+		if (snap.webUrl) add(t.fg("mdLink", snap.webUrl));
 		if (!parts.length) parts.push(t.fg("muted", "no members"));
-		return padTo(parts.join(dot), inner);
+		return padTo(` ${parts.join(dot)}`, inner);
 	}
 
 	private footerHint(inner = 200): string {
 		const t = this.theme;
 		const hint = (keys: string, label: string) => `${t.fg("accent", keys)} ${t.fg("muted", label)}`;
-		const common = [hint("tab", "views"), hint("/", "filter"), hint("q", "close")];
+		const common = [hint("p", "post"), hint("W", "web"), hint("tab", "views"), hint("q", "close")];
 		const hints =
 			this.tab === "board"
-				? [hint("↑↓", "select"), hint("enter", "expand"), ...common]
+				? [hint("↑↓", "select"), hint("r", "reply"), hint("/", "@member"), hint("c", "#chan"), hint("e", "alerts"), ...common]
 				: this.tab === "members"
-					? [hint("↑↓", "select"), hint("enter", "show posts"), ...common]
-					: [hint("←→", "replay"), hint("space", "play"), hint("L", "live"), ...common];
-		const sep = t.fg("borderMuted", "  ·  ");
+					? [hint("↑↓", "select"), hint("enter", "posts"), hint("w", "wake"), hint("m", "land"), hint("x", "kill"), ...common]
+					: this.tab === "timeline"
+						? [hint("←→", "replay"), hint("space", "play"), hint("L", "live"), ...common]
+						: [hint("↑↓", "scroll"), hint("S", "stop"), ...common];
+		const sep = t.fg("borderMuted", " · ");
 		while (hints.length > 1 && visibleWidth(hints.join(sep)) > inner - 2) hints.splice(hints.length - 2, 1);
 		return hints.join(sep);
 	}
@@ -621,7 +910,7 @@ export class SwarmPane {
 		let text = "";
 		const hits: { tab: Tab; start: number; end: number }[] = [];
 		TABS.forEach((tab, index) => {
-			if (index) text += t.fg("borderMuted", "  ");
+			if (index) text += t.fg("borderMuted", " ");
 			const label = ` ${tab.label} `;
 			const start = visibleWidth(text);
 			text += tab.id === this.tab ? t.fg("accent", t.bold(label)) : t.fg("muted", label);
@@ -632,38 +921,124 @@ export class SwarmPane {
 
 	// ---------------------------------------------------------------------- body
 
-	private buildBody(inner: number): {
+	private buildBody(
+		snap: SwarmSnapshot,
+		width: number,
+		isSplit: boolean,
+	): {
 		lines: string[];
 		blocks: Block[];
 		memberAt: (string | undefined)[];
 		blockAt: (number | undefined)[];
 	} {
-		if (this.tab === "members") {
-			const { lines, memberAt } = this.memberLines(inner);
-			return { lines, blocks: [], memberAt, blockAt: [] };
-		}
-		if (this.tab === "graph") {
-			return { lines: this.graphLines(inner), blocks: [], memberAt: [], blockAt: [] };
-		}
-		return this.boardLines(inner);
+		if (this.tab === "overview") return { lines: this.overviewLines(snap, width), blocks: [], memberAt: [], blockAt: [] };
+		if (this.tab === "members") return this.memberLines(snap, width, isSplit);
+		if (this.tab === "timeline") return { lines: this.timelineLines(snap, width), blocks: [], memberAt: [], blockAt: [] };
+		return this.boardLines(snap, width, isSplit);
 	}
 
-	private boardLines(inner: number): {
+	private overviewLines(snap: SwarmSnapshot, width: number): string[] {
+		const t = this.theme;
+		const meta = snap.meta!;
+		const lines: string[] = [""];
+
+		// Goal
+		lines.push(`  ${t.fg("accent", t.bold("GOAL"))}`);
+		for (const line of wrapTextWithAnsi(meta.task || "(no task)", Math.max(12, width - 6)).slice(0, 5)) {
+			lines.push(`  ${line}`);
+		}
+		lines.push("");
+
+		// Budget & Progress
+		if (snap.budget) {
+			const barWidth = clamp(Math.floor(width * 0.3), 12, 28);
+			const bar = progressBar(t, snap.budget.percent, barWidth, snap.budget.overBudget);
+			const statusNote = snap.budget.overBudget ? t.fg("error", " OVER BUDGET") : snap.budget.muted ? t.fg("success", " converging") : "";
+			lines.push(
+				`  ${t.fg("accent", t.bold("BUDGET"))}  ${bar} ${t.bold(`${snap.budget.elapsedLabel}`)} / ${snap.budget.budgetLabel} (${snap.budget.percent}%)${statusNote}`,
+			);
+			lines.push(
+				`  ${t.fg("muted", "STATS ")}  ${plural(snap.counts.total, "member")} · ${plural(snap.counts.posts, "post")} · ${plural(snap.counts.doneMilestones, "milestone")} · ${plural(snap.counts.worktrees, "worktree")} · ${money(snap.usage.cost)}`,
+			);
+			lines.push("");
+		}
+
+		// Work Groups / Channels
+		lines.push(`  ${t.fg("accent", t.bold("WORK GROUPS & CHANNELS"))}`);
+		if (snap.groups.length) {
+			for (const g of snap.groups) {
+				const stats = [
+					g.working ? t.fg("success", `${g.working} working`) : "",
+					g.parked ? t.fg("muted", `${g.parked} parked`) : "",
+					g.done ? t.fg("accent", `${g.done} done`) : "",
+					t.fg("dim", `${g.postCount} posts`),
+				]
+					.filter(Boolean)
+					.join(" · ");
+				lines.push(`  ${t.bold(g.label)}  ${stats}`);
+				if (g.topic) lines.push(`    ${t.fg("muted", truncateToWidth(g.topic, width - 8, "…"))}`);
+			}
+		} else {
+			for (const ch of snap.channels) {
+				lines.push(`  ${t.fg("mdLink", `#${ch.name}`)}  ${t.fg("muted", `${ch.postCount} posts · ${ch.memberNames.length} members`)}`);
+			}
+		}
+		lines.push("");
+
+		// Milestones ([done])
+		const donePosts = snap.posts.filter((p) => p.isDone).slice(-5);
+		lines.push(`  ${t.fg("accent", t.bold("MILESTONES"))} ${t.fg("muted", `(${donePosts.length})`)}`);
+		if (!donePosts.length) {
+			lines.push(t.fg("muted", "  No [done] reports yet."));
+		} else {
+			for (const p of donePosts) {
+				const firstLine = p.text.split("\n")[0] ?? "";
+				lines.push(`  ${t.fg("success", "✓")} ${t.fg("accent", `#${p.seq}`)} ${t.bold(`@${p.from}`)} ${truncateToWidth(firstLine, Math.max(10, width - 22), "…")}`);
+			}
+		}
+		lines.push("");
+
+		// Artifacts / Screenshots
+		if (snap.artifacts.length) {
+			lines.push(`  ${t.fg("accent", t.bold("ARTIFACTS & SCREENSHOTS"))} ${t.fg("muted", `(${snap.artifacts.length})`)}`);
+			for (const a of snap.artifacts.slice(0, 6)) {
+				const tag = a.isImage ? t.fg("accent", "[img]") : t.fg("muted", "[file]");
+				const ok = a.exists ? "" : t.fg("warning", " (missing)");
+				lines.push(`  ${tag} ${truncateToWidth(a.rawPath, Math.max(10, width - 28), "…")} ${t.fg("dim", `#${a.seq} @${a.from}`)}${ok}`);
+			}
+			lines.push("");
+		}
+
+		// Web dashboard link
+		if (snap.webUrl) {
+			lines.push(`  ${t.fg("accent", t.bold("WEB DASHBOARD"))}  ${t.fg("mdLink", snap.webUrl)}`);
+		} else {
+			lines.push(`  ${t.fg("muted", "Tip: press W (or run /swarm-web) to open the local visual dashboard with SVG graph & image preview.")}`);
+		}
+		return lines;
+	}
+
+	private boardLines(
+		snap: SwarmSnapshot,
+		width: number,
+		isSplit: boolean,
+	): {
 		lines: string[];
 		blocks: Block[];
 		memberAt: (string | undefined)[];
 		blockAt: (number | undefined)[];
 	} {
 		const t = this.theme;
-		const posts = this.filteredPosts();
+		const posts = this.filteredPosts(snap.posts);
 		const lines: string[] = [];
 		const blocks: Block[] = [];
 		const blockAt: (number | undefined)[] = [];
 
 		if (!posts.length) {
-			const status = this.manager.swarm?.status;
-			const reason = this.filter
-				? [`No posts from or to @${this.filter}.`, "Press / to cycle the filter."]
+			const status = snap.meta?.status;
+			const hasFilter = Boolean(this.memberFilter || this.channelFilter || this.alertsOnly);
+			const reason = hasFilter
+				? ["No posts match the current filter.", "Press 0 to reset filters, / for member, c for channel."]
 				: status === "done"
 					? ["No posts on this board.", "The swarm finished without a board record."]
 					: status === "stopped"
@@ -676,30 +1051,40 @@ export class SwarmPane {
 			this.selectedPost = posts[posts.length - 1].seq;
 		}
 
-		const push = (line: string, block?: number) => {
+		const push = (line: string, blockIdx?: number) => {
 			lines.push(line);
-			blockAt.push(block ?? blocks.length);
+			blockAt.push(blockIdx ?? blocks.length);
 		};
+
+		const previewLimit = isSplit ? 1 : PREVIEW_LINES;
 
 		for (const post of posts) {
 			const start = lines.length;
 			const selected = post.seq === this.selectedPost;
-			push(this.postHeader(post, inner, selected));
+			push(this.postHeader(post, width, selected));
 
 			const body = (post.text || "(empty)").replace(/\t/g, "  ");
-			const wrapped = wrapTextWithAnsi(body, Math.max(8, inner - 6));
-			const expanded = this.expanded.has(post.seq);
-			const hidden = wrapped.length - PREVIEW_LINES;
-			const shown = !expanded && hidden > 0 ? wrapped.slice(0, PREVIEW_LINES) : wrapped;
-			for (const line of shown) push(`    ${truncateToWidth(line, inner - 5, "")}`);
-			if (!expanded && hidden > 0) push(t.fg("muted", `    … ${plural(hidden, "more line")} · enter`));
+			if (isSplit) {
+				const firstLine = body.split("\n").map((l) => l.trim()).find(Boolean) ?? "(empty)";
+				push(`    ${highlightInline(t, truncateToWidth(firstLine, Math.max(8, width - 6), "…"))}`);
+			} else {
+				const wrapped = wrapTextWithAnsi(body, Math.max(8, width - 6));
+				const expanded = this.expanded.has(post.seq);
+				const hidden = wrapped.length - previewLimit;
+				const shown = !expanded && hidden > 0 ? wrapped.slice(0, previewLimit) : wrapped;
+				for (const line of shown) {
+					push(`    ${highlightInline(t, truncateToWidth(line, width - 5, ""))}`);
+				}
+				if (!expanded && hidden > 0) {
+					push(t.fg("muted", `    … ${plural(hidden, "more line")} · enter`));
+				}
+			}
 
-			blocks.push({ post, start, height: lines.length - start });
+			blocks.push({ key: post.seq, start, height: lines.length - start });
 			push("");
 		}
 
 		if (this.follow && posts.length) {
-			// drop the trailing separator so the newest post sits flush against the frame
 			lines.pop();
 			blockAt.pop();
 		}
@@ -707,14 +1092,15 @@ export class SwarmPane {
 		return { lines, blocks, memberAt: [], blockAt };
 	}
 
-	private postHeader(post: SwarmPost, inner: number, selected: boolean): string {
+	private postHeader(post: PostSnapshot, width: number, selected: boolean): string {
 		const t = this.theme;
 		const gutter = selected ? t.fg("accent", "▎") : " ";
-		const wide = inner - 2;
+		const wide = width - 2;
 
-		const name = post.from === "coordinator" ? t.bold(t.fg("accent", `@${post.from}`)) : t.bold(`@${post.from}`);
-		const chan = post.channel && post.channel !== "main" ? `${t.fg("accent", `#${post.channel}`)} ` : "";
-		const base = `${t.fg("accent", `#${post.seq}`)} ${chan}${name}`;
+		const name = post.from === "coordinator" || post.from === "user" ? t.bold(t.fg("accent", `@${post.from}`)) : t.bold(`@${post.from}`);
+		const chan = post.channel && post.channel !== MAIN ? `${t.fg("mdLink", `#${post.channel}`)} ` : "";
+		const badge = post.isDone ? `${t.fg("success", "✓")} ` : "";
+		const base = `${badge}${t.fg("accent", `#${post.seq}`)} ${chan}${name}`;
 		const kind = t.fg(KIND_COLOR[post.kind] ?? "muted", post.kind);
 		const right = `${kind} ${t.fg("muted", clock(post.ts))}`;
 
@@ -725,32 +1111,45 @@ export class SwarmPane {
 		return `${gutter} ${clipped}${" ".repeat(gap)}${right}`;
 	}
 
-	private recipientLabel(post: SwarmPost): string {
+	private recipientLabel(post: PostSnapshot): string {
 		if (!post.to.length) return this.theme.fg("muted", "nobody");
 		const names = post.to.map((name) => `@${name}`);
 		if (names.length <= 2) return names.join(" ");
 		return `${names.slice(0, 2).join(" ")} ${this.theme.fg("muted", `+${names.length - 2}`)}`;
 	}
 
-	private memberLines(inner: number): { lines: string[]; memberAt: (string | undefined)[] } {
+	private memberLines(
+		snap: SwarmSnapshot,
+		width: number,
+		isSplit: boolean,
+	): {
+		lines: string[];
+		blocks: Block[];
+		memberAt: (string | undefined)[];
+		blockAt: (number | undefined)[];
+	} {
 		const t = this.theme;
-		const meta = this.manager.swarm;
 		const lines: string[] = [];
-		if (!meta) return { lines, memberAt: [] };
+		const blocks: Block[] = [];
 		const memberAt: (string | undefined)[] = [];
 
-		const names = meta.members.map((m) => `@${m.name}`);
-		const nameWidth = clamp(Math.max(10, ...names.map((n) => visibleWidth(n))), 10, 18);
-		const showRole = inner >= 58;
-		const showState = inner >= 74;
-		const showCost = inner >= 62;
-		const roleWidth = showRole ? 8 : 0;
-		const stateWidth = showState ? 10 : 0;
-		const costWidth = showCost ? 8 : 0;
+		if (!snap.members.length) {
+			return { lines: ["", t.fg("muted", "  No members yet — ask the coordinator to add some.")], blocks, memberAt, blockAt: [] };
+		}
 
-		// Content width is inner - 2. Columns: gutter(2) glyph(2) name(+1) role(+1) state activity last(8) cost.
-		const fixed = 4 + (nameWidth + 1) + (showRole ? roleWidth + 1 : 0) + stateWidth + 8 + costWidth;
-		const activityWidth = Math.max(6, inner - 2 - fixed);
+		const ordered = this.orderedMembers(snap.members);
+		if (!this.selectedMember || !ordered.some((m) => m.name === this.selectedMember)) {
+			this.selectedMember = ordered[0].name;
+		}
+
+		const names = ordered.map((m) => `@${m.name}`);
+		const nameWidth = clamp(Math.max(10, ...names.map((n) => visibleWidth(n))), 10, 18);
+		const showRole = width >= 54;
+		const showCost = width >= 60;
+		const roleWidth = showRole ? 8 : 0;
+		const costWidth = showCost ? 7 : 0;
+		const fixed = 4 + (nameWidth + 1) + (showRole ? roleWidth + 1 : 0) + 7 + costWidth;
+		const activityWidth = Math.max(6, width - 2 - fixed);
 
 		const push = (line: string, owner?: string) => {
 			lines.push(line);
@@ -759,195 +1158,199 @@ export class SwarmPane {
 
 		const header = [
 			"    ",
-			padTo(t.fg("muted", "MEMBER"), nameWidth + (showRole ? 1 : 0)),
+			padTo(t.fg("muted", "MEMBER"), nameWidth + 1),
 			showRole ? padTo(t.fg("muted", "ROLE"), roleWidth + 1) : "",
-			showState ? padTo(t.fg("muted", "STATE"), stateWidth) : "",
 			padTo(t.fg("muted", "ACTIVITY"), activityWidth),
-			rightAlign(t.fg("muted", "LAST"), 8),
+			rightAlign(t.fg("muted", "LAST"), 7),
 			showCost ? rightAlign(t.fg("muted", "COST"), costWidth) : "",
 		].join("");
 		push("");
-		push(truncateToWidth(header, inner - 2, ""));
+		push(truncateToWidth(header, width - 2, ""));
 		push("");
 
-		if (!meta.members.length) {
-			push(t.fg("muted", "  No members yet — ask the coordinator to add some."));
-			return { lines, memberAt };
-		}
-
-		const row = (member: SwarmMember) => {
+		const row = (member: MemberSnapshot) => {
+			const start = lines.length;
 			const selected = member.name === this.selectedMember;
 			const gutter = selected ? t.fg("accent", "▎") : " ";
 			const glyph = stateGlyph(t, member.state);
-			const name = padTo(selected ? t.bold(t.fg("accent", `@${member.name}`)) : t.bold(`@${member.name}`), nameWidth + (showRole ? 1 : 0));
+			const wt = member.worktree ? t.fg("mdLink", "⎇") : "";
+			const name = padTo(
+				selected ? t.bold(t.fg("accent", `@${member.name}${wt}`)) : t.bold(`@${member.name}${wt}`),
+				nameWidth + 1,
+			);
 			const role = showRole ? padTo(t.fg("muted", member.role), roleWidth + 1) : "";
-			const state = showState ? padTo(stateCell(member.state), stateWidth) : "";
-			const activity = padTo(t.fg(member.state === "working" ? "text" : "dim", this.activityOf(member)), activityWidth);
+			const activity = padTo(t.fg(member.state === "working" ? "text" : "dim", member.activityLabel), activityWidth);
 			const last = rightAlign(
 				member.pendingSeq ? t.fg("warning", `#${member.pendingSeq}`) : member.lastPost ? t.fg("muted", `#${member.lastPost}`) : t.fg("muted", "—"),
-				8,
+				7,
 			);
-			const cost = showCost ? rightAlign(t.fg("muted", money(member.usage?.cost ?? 0)), costWidth) : "";
-			push(truncateToWidth(`${gutter} ${glyph} ${name}${role}${state}${activity}${last}${cost}`, inner - 2, ""), member.name);
+			const cost = showCost ? rightAlign(t.fg("muted", money(member.usage.cost)), costWidth) : "";
+			push(truncateToWidth(`${gutter} ${glyph} ${name}${role}${activity}${last}${cost}`, width - 2, ""), member.name);
+			blocks.push({ key: member.name, start, height: 1 });
 		};
 
-		const section = (label: string, members: SwarmMember[], color: string) => {
-			if (!members.length) return;
-			push(`${" ".repeat(2)}${t.fg(color, label.toUpperCase())} ${t.fg("muted", String(members.length))}`);
-			push("");
-			for (const member of members) row(member);
+		const section = (label: string, list: MemberSnapshot[], color: string) => {
+			if (!list.length) return;
+			push(`  ${t.fg(color, label.toUpperCase())} ${t.fg("muted", String(list.length))}`);
+			for (const member of list) row(member);
 			push("");
 		};
 
-		const active = meta.members.filter((m) => m.state === "working");
-		const waiting = meta.members.filter((m) => m.state === "waiting");
-		const stopped = meta.members.filter((m) => m.state === "stopped");
-		const killed = meta.members.filter((m) => m.state === "killed");
+		section("working", ordered.filter((m) => m.state === "working"), "success");
+		section("parked", ordered.filter((m) => m.state === "waiting"), "muted");
+		section("stopped", ordered.filter((m) => m.state === "stopped"), "warning");
+		section("killed", ordered.filter((m) => m.state === "killed"), "dim");
 
-		section("working", active, "success");
-		section("parked", waiting, "muted");
-		section("stopped", stopped, "warning");
-		section("killed", killed, "dim");
-
-		const usage = this.manager.usage();
-		const summary = [
-			plural(meta.members.length, "member"),
-			`↑${compact(usage.input)} ↓${compact(usage.output)}`,
-			usage.cacheRead ? `cache ${compact(usage.cacheRead)}` : "",
-			usage.cost ? money(usage.cost) : "",
-			this.manager.activeRuns ? `${this.manager.activeRuns} running` : "",
-		].filter(Boolean);
-		push(t.fg("muted", `  ${summary.join(" · ")}`));
-
-		return { lines, memberAt };
-	}
-
-	private activityOf(member: SwarmMember): string {
-		// A parked member has nothing useful in `activity` except the word "sleeping": what matters
-		// is the sequence number it is asleep on.
-		if (member.state === "waiting") {
-			if (member.pendingSeq) return `rung by #${member.pendingSeq}`;
-			return member.lastReadSeq ? `parked on #${member.lastReadSeq}` : "parked";
-		}
-		if (member.state === "killed") return member.error ? `killed · ${member.error}` : "killed";
-		if (member.state === "stopped") return member.error ? `stopped · ${member.error}` : "stopped, revivable";
-		if (member.pendingSeq) return `rung by #${member.pendingSeq}`;
-		if (member.activity) return member.activity;
-		return "working";
-	}
-
-	private graphLines(inner: number): string[] {
-		const t = this.theme;
-		const meta = this.manager.swarm;
-		if (!meta) return [];
-		const all = this.manager.posts;
-		const cursor = this.cursor === -1 ? all.length : this.cursor;
-		const posts = all.slice(0, cursor);
-		const out: string[] = [];
-
-		const nodes = ["coordinator", ...meta.members.map((m) => m.name)];
-		const edges = new Map<string, { from: string; to: string; count: number }>();
-		for (const post of posts) {
-			const targets = post.to.length ? post.to : post.from === "coordinator" ? [] : ["coordinator"];
-			for (const target of targets) {
-				if (target.toLowerCase() === post.from.toLowerCase()) continue;
-				const key = `${post.from}\u0000${target}`;
-				const edge = edges.get(key);
-				if (edge) edge.count += 1;
-				else edges.set(key, { from: post.from, to: target, count: 1 });
-			}
-		}
-
-		const labelWidth = clamp(Math.max(...nodes.map((n) => visibleWidth(`@${n}`))) + 2, 10, 16);
-		const maxCols = Math.max(1, Math.floor((inner - labelWidth - 2) / 4));
-		const cellWidth = clamp(Math.floor((inner - labelWidth - 2) / Math.max(1, Math.min(nodes.length, maxCols))), 4, 6);
-		const columns = nodes.slice(0, maxCols);
-		const abbrevs = this.abbreviations(columns, cellWidth - 1);
-
-		out.push("");
-		out.push(
-			`  ${padTo(t.fg("muted", "from \\ to"), labelWidth)}${columns
-				.map((_, i) => padTo(t.fg("muted", abbrevs[i]), cellWidth))
-				.join("")}${columns.length < nodes.length ? t.fg("dim", " …") : ""}`,
-		);
-
-		for (const row of nodes) {
-			const cells: string[] = [];
-			for (const column of columns) {
-				if (row === column) {
-					cells.push(padTo(t.fg("borderMuted", " ·"), cellWidth));
-					continue;
+		if (!isSplit) {
+			const sel = ordered.find((m) => m.name === this.selectedMember);
+			if (sel) {
+				push(t.fg("borderMuted", `  ${"─".repeat(Math.max(8, width - 4))}`));
+				push(`  ${t.bold(t.fg("accent", `@${sel.name}`))} ${t.fg("muted", `· ${sel.role} · ${sel.stateLabel} · ${sel.channels.map((c) => `#${c}`).join(" ")}`)}`);
+				if (sel.branch) push(`  ${t.fg("mdLink", `branch ${sel.branch}`)}${sel.worktree ? t.fg("dim", ` (${sel.worktree})`) : ""}`);
+				for (const bl of wrapTextWithAnsi(sel.brief, Math.max(10, width - 6)).slice(0, 4)) {
+					push(`  ${t.fg("muted", bl)}`);
 				}
-				const edge = edges.get(`${row}\u0000${column}`);
-				cells.push(this.heatCell(edge?.count ?? 0, cellWidth));
 			}
-			const me = this.filter && this.filter.toLowerCase() === row.toLowerCase();
-			const label = padTo(me ? t.bold(t.fg("accent", `@${row}`)) : row === "coordinator" ? t.bold(t.fg("accent", `@${row}`)) : t.bold(`@${row}`), labelWidth);
-			out.push(`  ${label}${cells.join("")}`);
 		}
 
-		if (columns.length < nodes.length) {
-			out.push(t.fg("muted", `  … ${nodes.length - columns.length} more members (widen the pane or cycle the filter)`));
-		}
+		return { lines, blocks, memberAt, blockAt: [] };
+	}
 
-		out.push("");
-		const totalLinks = [...edges.values()].reduce((sum, edge) => sum + edge.count, 0);
-		const position = this.cursor === -1 ? "live" : `replay #${cursor}/${this.liveCursor()}`;
-		out.push(t.fg("muted", `  ${plural(posts.length, "post")} · ${plural(totalLinks, "mention")} · ${position}`));
+	private buildDetailPane(snap: SwarmSnapshot, width: number, height: number): string[] {
+		const t = this.theme;
+		const out: string[] = [];
+		const push = (line: string) => {
+			if (out.length < height) out.push(truncateToWidth(line, width, "…"));
+		};
 
-		if (!edges.size) {
-			// A grid of dots teaches nothing: say why it is empty instead.
-			out.push(t.fg("muted", "  No direct mentions yet — posts addressed to the whole board draw no link."));
+		if (this.tab === "board") {
+			const posts = this.filteredPosts(snap.posts);
+			const post = posts.find((p) => p.seq === this.selectedPost) ?? posts[posts.length - 1];
+			if (!post) {
+				push("");
+				push(t.fg("muted", "  Select a post to inspect."));
+				return out;
+			}
+			push("");
+			push(`  ${t.fg("accent", t.bold(`#${post.seq}`))} ${t.fg("mdLink", `#${post.channel}`)} ${t.bold(`@${post.from}`)} ${t.fg("dim", "→")} ${this.recipientLabel(post)}`);
+			push(`  ${t.fg(KIND_COLOR[post.kind] ?? "muted", post.kind)} ${t.fg("muted", `· ${clock(post.ts)}`)} ${post.isDone ? t.fg("success", "· [done]") : ""}`);
+			push(t.fg("borderMuted", `  ${"─".repeat(Math.max(4, width - 4))}`));
+			const wrapped = wrapTextWithAnsi((post.text || "(empty)").replace(/\t/g, "  "), Math.max(10, width - 5));
+			for (const line of wrapped) {
+				if (out.length >= height - (post.artifacts.length ? 2 : 0)) break;
+				push(`  ${highlightInline(t, line)}`);
+			}
+			if (post.artifacts.length && out.length < height) {
+				push(t.fg("mdLink", `  📎 ${post.artifacts.join(", ")}`));
+			}
 			return out;
 		}
 
-		// Legend only when an abbreviation actually hides the full name.
-		const clipped = columns.filter((name, i) => abbrevs[i] !== name);
-		if (clipped.length) {
-			const legend = columns.map((name, i) => `@${abbrevs[i]}=${name}`);
-			for (const line of this.wrapList(legend, inner - 2, "  ")) out.push(t.fg("muted", line));
+		if (this.tab === "members") {
+			const member = snap.members.find((m) => m.name === this.selectedMember) ?? snap.members[0];
+			if (!member) {
+				push("");
+				push(t.fg("muted", "  Select a member to inspect."));
+				return out;
+			}
+			push("");
+			push(`  ${stateGlyph(t, member.state)} ${t.bold(t.fg("accent", `@${member.name}`))} ${t.fg("muted", `(${member.role} · ${member.stateLabel})`)}`);
+			const metaBits = [
+				member.model ? `model ${member.model}` : "default model",
+				`runs ${member.runs}`,
+				member.parkedDurationMs ? `parked ${duration(member.parkedDurationMs)}` : "",
+			].filter(Boolean);
+			push(`  ${t.fg("muted", metaBits.join(" · "))}`);
+			push(`  ${t.fg("mdLink", member.channels.map((c) => `#${c}`).join(" "))} ${t.fg("dim", `(home #${member.homeChannel})`)}`);
+			push(
+				`  ${t.fg("muted", `tokens ↑${compact(member.usage.input)} ↓${compact(member.usage.output)} cache ${compact(member.usage.cacheRead)} · ${money(member.usage.cost)}`)}`,
+			);
+			if (member.branch) {
+				push(`  ${t.fg("mdLink", `⎇ ${member.branch}`)}${member.worktree ? t.fg("success", " (worktree active)") : t.fg("dim", " (landed)")}`);
+			}
+			if (member.error) {
+				push(`  ${t.fg("error", `error: ${member.error}`)}`);
+			}
+			push(t.fg("borderMuted", `  ${"─".repeat(Math.max(4, width - 4))}`));
+
+			if (member.recentEvents.length && out.length < height - 2) {
+				push(`  ${t.fg("accent", t.bold("RECENT ACTIVITY"))}`);
+				for (const ev of member.recentEvents.slice(-6).reverse()) {
+					push(`  ${t.fg("dim", clock(ev.ts))} ${ev.label}`);
+				}
+				push("");
+			}
+
+			const recentPosts = snap.posts.filter((p) => p.from.toLowerCase() === member.name.toLowerCase()).slice(-3).reverse();
+			if (recentPosts.length && out.length < height - 2) {
+				push(`  ${t.fg("accent", t.bold("LATEST POSTS"))}`);
+				for (const p of recentPosts) {
+					const first = (p.text.split("\n")[0] ?? "").trim();
+					push(`  ${t.fg("accent", `#${p.seq}`)} ${t.fg("muted", p.kind)} ${first}`);
+				}
+				push("");
+			}
+
+			if (out.length < height - 2) {
+				push(`  ${t.fg("accent", t.bold("BRIEF"))}`);
+				const briefLines = wrapTextWithAnsi(member.brief || "(empty)", Math.max(10, width - 5));
+				const room = Math.max(2, height - out.length - 1);
+				for (const bl of briefLines.slice(0, room)) push(`  ${t.fg("muted", bl)}`);
+				if (briefLines.length > room) push(t.fg("dim", `  … (${briefLines.length - room} more lines)`));
+			}
+			return out;
 		}
 
 		return out;
 	}
 
-	private heatCell(count: number, width: number): string {
+	private timelineLines(snap: SwarmSnapshot, width: number): string[] {
 		const t = this.theme;
-		if (!count) return padTo(t.fg("borderMuted", " ·"), width);
-		const char = count >= 5 ? "█" : count >= 3 ? "▓" : count >= 2 ? "▒" : "░";
-		const color = count >= 5 ? "accent" : count >= 3 ? "warning" : "success";
-		return padTo(t.fg(color, char) + t.fg("dim", String(count)), width);
-	}
+		const all = snap.posts;
+		const cursor = this.cursor === -1 ? all.length : clamp(this.cursor, 0, all.length);
+		const graph = computeGraph(all, snap.members, cursor);
+		const out: string[] = [""];
 
-	/** Join items with two spaces, wrapping to `width` columns with `indent` on every line. */
-	private wrapList(items: string[], width: number, indent: string): string[] {
-		const lines: string[] = [];
-		let current = indent;
-		for (const item of items) {
-			const candidate = current === indent ? `${indent}${item}` : `${current}  ${item}`;
-			if (visibleWidth(candidate) > width && current !== indent) {
-				lines.push(current);
-				current = `${indent}${item}`;
-			} else {
-				current = candidate;
+		const posLabel = this.cursor === -1 ? t.fg("success", "LIVE") : t.fg("warning", `REPLAY #${cursor}/${all.length}`);
+		const barWidth = clamp(Math.floor(width * 0.35), 10, 32);
+		const pct = all.length ? Math.round((cursor / all.length) * 100) : 100;
+		out.push(`  ${t.fg("accent", t.bold("TIMELINE"))}  ${progressBar(t, pct, barWidth)}  ${posLabel}  ${t.fg("muted", `${plural(cursor, "post")} · ${plural(graph.totalMentions, "mention")}`)}`);
+		out.push("");
+
+		// Top communication edges (readable full names, no cryptic 3-char matrix).
+		out.push(`  ${t.fg("accent", t.bold("COMMUNICATION FLOW"))}`);
+		if (!graph.edges.length) {
+			out.push(t.fg("muted", "  No direct mentions up to this point — posts addressed to nobody draw no link."));
+		} else {
+			const maxCount = Math.max(1, ...graph.edges.map((e) => e.count));
+			const flowBarMax = clamp(Math.floor(width * 0.25), 8, 22);
+			for (const edge of graph.edges.slice(0, 8)) {
+				const filled = Math.max(1, Math.round((edge.count / maxCount) * flowBarMax));
+				const color = edge.count >= 5 ? "accent" : edge.count >= 3 ? "warning" : "success";
+				const bar = t.fg(color, "━".repeat(filled)) + t.fg("borderMuted", "─".repeat(flowBarMax - filled));
+				const label = padTo(`${t.bold(`@${edge.from}`)} ${t.fg("dim", "→")} ${t.bold(`@${edge.to}`)}`, clamp(Math.floor(width * 0.4), 20, 34));
+				out.push(`  ${label}  ${bar}  ${t.bold(String(edge.count))} ${t.fg("dim", `(last #${edge.lastSeq})`)}`);
 			}
 		}
-		if (current !== indent) lines.push(current);
-		return lines;
-	}
 
-	private abbreviations(names: string[], maxWidth = 3): string[] {
-		const out: string[] = [];
-		for (const name of names) {
-			// Use the room the cell has before falling back to three letters and a legend.
-			let width = Math.max(3, Math.min(maxWidth, visibleWidth(name)));
-			let short = shortName(name, width);
-			while (out.some((used) => used.toLowerCase() === short.toLowerCase()) && width < visibleWidth(name)) {
-				width += 1;
-				short = shortName(name, width);
+		out.push("");
+		out.push(t.fg("borderMuted", `  ${"─".repeat(Math.max(10, width - 4))}`));
+
+		// Synced post preview at the replay cursor.
+		const activePost = cursor > 0 ? all[cursor - 1] : undefined;
+		if (!activePost) {
+			out.push(t.fg("muted", "  Replay at #0 (before the first post). Press → or space to step forward."));
+		} else {
+			out.push(
+				`  ${t.fg("accent", t.bold(`AT #${activePost.seq}`))} ${t.fg("mdLink", `#${activePost.channel}`)} ${t.bold(`@${activePost.from}`)} ${t.fg("dim", "→")} ${this.recipientLabel(activePost)}  ${t.fg(KIND_COLOR[activePost.kind] ?? "muted", activePost.kind)} ${t.fg("muted", clock(activePost.ts))}`,
+			);
+			const wrapped = wrapTextWithAnsi((activePost.text || "(empty)").replace(/\t/g, "  "), Math.max(12, width - 6));
+			for (const line of wrapped.slice(0, 8)) {
+				out.push(`    ${highlightInline(t, line)}`);
 			}
-			out.push(short);
+			if (wrapped.length > 8) out.push(t.fg("dim", `    … ${wrapped.length - 8} more lines`));
 		}
+
 		return out;
 	}
 }

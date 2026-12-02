@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { emptyUsage, type RawPost, type SwarmMember, type SwarmMeta, type SwarmPost } from "./types.ts";
 
@@ -69,6 +69,10 @@ export class BoardStore {
 	posts: SwarmPost[] = [];
 	/** Highest sequence number this process has already routed. */
 	private seen = 0;
+	/** Byte offset already consumed from board.jsonl for incremental tailing. */
+	private byteOffset = 0;
+	/** Incomplete trailing line waiting for its closing newline. */
+	private trailing = "";
 
 	constructor(public meta: SwarmMeta) {
 		this.metaPath = join(meta.dir, "swarm.json");
@@ -123,10 +127,38 @@ export class BoardStore {
 	}
 
 	reload(): void {
-		this.posts = [];
-		if (!existsSync(this.boardPath)) return;
-		const text = readFileSync(this.boardPath, "utf8");
-		for (const line of text.split("\n")) {
+		if (!existsSync(this.boardPath)) {
+			this.posts = [];
+			this.byteOffset = 0;
+			this.trailing = "";
+			return;
+		}
+		const size = statSync(this.boardPath).size;
+		if (size === this.byteOffset) return;
+		if (size < this.byteOffset) {
+			// File was truncated or replaced; fall back to full reload.
+			this.posts = [];
+			this.byteOffset = 0;
+			this.trailing = "";
+		}
+		const toRead = size - this.byteOffset;
+		if (toRead <= 0) return;
+
+		const buf = Buffer.allocUnsafe(toRead);
+		const fd = openSync(this.boardPath, "r");
+		let bytesRead = 0;
+		try {
+			bytesRead = readSync(fd, buf, 0, toRead, this.byteOffset);
+		} finally {
+			closeSync(fd);
+		}
+		this.byteOffset += bytesRead;
+		const chunk = this.trailing + buf.subarray(0, bytesRead).toString("utf8");
+		const endsWithNewline = chunk.endsWith("\n");
+		const lines = chunk.split("\n");
+		this.trailing = endsWithNewline ? "" : (lines.pop() ?? "");
+
+		for (const line of lines) {
 			if (!line.trim()) continue;
 			try {
 				const raw = JSON.parse(line) as Partial<RawPost>;
@@ -143,7 +175,7 @@ export class BoardStore {
 					ts: typeof raw.ts === "number" ? raw.ts : nowTs(),
 				});
 			} catch {
-				// A partially written trailing line is ignored until the next sync.
+				// Ignore malformed lines safely.
 			}
 		}
 	}

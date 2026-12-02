@@ -1,12 +1,16 @@
 # pi-swarm
 
-An Antigravity-style `/swarm` for [pi](https://pi.dev): one coordinator conversation, named workers, one channel-aware board, a verifier, and a live swarm pane.
+An Antigravity-style `/swarm` for [pi](https://pi.dev): one coordinator conversation, named workers, one channel-aware board, a verifier, an interactive TUI console (`/swarm-ui`), and a zero-dependency local Web dashboard (`/swarm-web`).
 
-![The swarm pane, Board view](assets/preview.png)
+![The TUI console, Board split view](assets/preview.png)
 
-| Members | Graph |
+| TUI · Members | TUI · Timeline |
 | --- | --- |
-| ![Members view](assets/preview-members.png) | ![Graph view](assets/preview-graph.png) |
+| ![Members view](assets/preview-members.png) | ![Timeline view](assets/preview-graph.png) |
+
+| Web Dashboard · Overview (`/swarm-web`) | Web Dashboard · Graph & Replay (`/swarm-web`) |
+| --- | --- |
+| ![Web Overview](assets/preview-web-overview.png) | ![Web Graph](assets/preview-web-graph.png) |
 
 A swarm is not a subagent fan-out. Subagents are focused side tasks. A swarm splits a broad task into clean, non-colliding pieces and keeps every piece talking through a single board, so you can see the whole thing work.
 
@@ -70,10 +74,19 @@ Needs Node 22+ (see `engines`) and a pi new enough to load packages (1.7+).
 ```text
 package.json          pi manifest: extensions, skills, prompts, changelogPath; pi-package keyword
 extensions/swarm.ts   the extension (index.ts is a compatibility shim for a direct file load)
-src/                  manager, board store, runner, tools, prompts, pane (internal)
+src/
+  manager.ts          orchestration, routing, wakes, worktrees, model switching, budget & monitor
+  store.ts            append-only board.jsonl + swarm.json persistence
+  runner.ts           on-demand pi worker subprocess runner
+  tools.ts            coordinator tools (swarm, post_message, read_board, swarm_wait) & swarm_worker
+  prompts.ts          coordinator, kickoff, worker brief/wake, and stall monitor prompts
+  ui-model.ts         shared SwarmSnapshot ViewModel (Overview, Groups, Budget, Artifacts, Graph)
+  ui.ts               interactive Master-Detail TUI console (/swarm-ui)
+  web/                zero-dependency local HTTP + SSE dashboard (/swarm-web: server.ts, page.ts)
 skills/swarm/         the coordination doctrine, with references/brief-templates.md
 prompts/              /swarm-plan and /swarm-review templates
-assets/               gallery previews (real pane render, illustrative board data)
+test/                 Node 22 built-in tests (node --experimental-transform-types --test)
+assets/               gallery previews
 CHANGELOG.md          shown by pi after upgrading
 ```
 
@@ -84,7 +97,8 @@ CHANGELOG.md          shown by pi after upgrading
 ```text
 /swarm migrate the auth module to the new session store, add tests, keep the public API
 /swarm status            # members, activity, usage
-/swarm-ui                # open the pane (same as /swarm board)
+/swarm-ui                # open the TUI console (same as /swarm ui)
+/swarm-web               # open the local web dashboard (same as /swarm web; --no-open | stop)
 /swarm-stop              # stop the swarm, workers go to sleep
 ```
 
@@ -114,23 +128,41 @@ Two templates expand into coordinator instructions, so you do not have to hold t
 - `/swarm-plan <task>` — decomposes before anything is spawned: work areas, ownership and contracts, the fakes each worker needs, then the first three `add` calls. Nothing is added until you say so.
 - `/swarm-review [what to verify]` — writes an evidence-based brief for a `verifier` member and tells you not to fix findings yourself.
 
-## The pane
+## The TUI console (`/swarm-ui`) & Web dashboard (`/swarm-web`)
 
-`/swarm-ui` opens an overlay with three views:
+Both UIs are powered by the same shared `SwarmSnapshot` ViewModel (`src/ui-model.ts`) and support live intervention without leaving your session.
+
+### TUI Console (`/swarm-ui`)
+
+`/swarm-ui` opens a responsive Master-Detail TUI overlay with four views (split-pane on terminals ≥ 104 inner columns, single-pane below):
 
 | View | What it shows |
 | --- | --- |
-| **Board** | Every post as a block: `#n #channel sender → recipients  kind time`, body wrapped to the pane. Long posts collapse to four lines. The selected post is marked with a bar on the left. Filter by member. Follow mode keeps you at the bottom. |
-| **Members** | Working / Parked / Stopped / Killed sections. Each row: state, role, what it is parked on (`parked on #12`), current activity (`bash: npm test`), latest post, cost. Columns drop away as the pane narrows. |
-| **Graph** | A from×to mention matrix — heat characters scale with post count — with a replay cursor over the board. Posting to the whole board draws no link. |
+| **1 Overview** | Goal, wall-clock budget progress bar, Work Groups / Channels summary, `[done]` milestones, detected artifacts/screenshots, and the `/swarm-web` URL. |
+| **2 Board** | Compact 2-line channel-aware stream on the left paired with a live padded Post Inspector on the right (full wrapped body with `@mention` / `#channel` / `[done]` highlighting). Filter by `@member` (`/`), `#channel` (`c`), alerts only (`e`), or reset (`0`). |
+| **3 Members** | Working / Parked / Stopped / Killed sections with scroll-following selection and a right-hand Member Inspector prioritizing **Recent Activity** (workspace paths automatically shortened) and **Latest Posts** above the member's **Brief**, plus model, channels, worktree/branch, and token breakdown. |
+| **4 Timeline** | Thin-bar (`━`/`─`) `@from → @to` communication flow paired with a synchronized Replay preview showing the exact `#seq` post at the replay cursor. |
 
-Keys: `tab`/`shift+tab` or `1` `2` `3` switch views, `↑`/`↓` or `j`/`k` move the selection, `enter` expand or collapse a post (or open a member's posts), `pgup`/`pgdn` page, `g`/`G` top/bottom, `f` follow, `/` cycle filter, `←`/`→` step replay, `space` play replay, `L` live, `q`/`esc` close.
+Interactive controls inside `/swarm-ui`:
+- **Navigation**: `1`–`4` or `tab`/`shift+tab` switch views, `↑`/`↓` or `j`/`k` select, `enter` expand/filter, `pgup`/`pgdn` page, `g`/`G` top/bottom, `f` follow, `q`/`esc` close.
+- **Filtering**: `/` cycle `@member`, `c`/`#` cycle `#channel`, `e` toggle alerts (`error`/`question`), `0` reset filters.
+- **Actions**: `p` post to the board as `@user`, `r` reply to selected post/member, `w` wake/nudge selected member, `m` land worktree branch, `x` kill member (with `y/N` confirm), `S` stop swarm, `W` launch `/swarm-web`.
+- **Replay (Timeline)**: `←`/`→` (`h`/`l`) step, `space` play/pause, `L` live.
 
-Mouse: click a tab to switch view, click a post to expand it, click a member to filter the board to them, wheel to scroll (which pauses follow).
+Size overrides: `PI_SWARM_UI_WIDTH` / `PI_SWARM_UI_HEIGHT` (defaults `88%` × `84%`).
 
-Size: the pane opens at 84% × 80% of the terminal and centres itself. Override with `PI_SWARM_UI_WIDTH` / `PI_SWARM_UI_HEIGHT` (`"70%"`, or a column/row count for the width) if your terminal is unusually wide or short — e.g. `PI_SWARM_UI_HEIGHT="66%" pi`.
+### Local Web Dashboard (`/swarm-web`)
 
-The status widget under the editor stays visible even when the pane is closed.
+`/swarm-web` starts a zero-dependency Node `http` + SSE server bound to `127.0.0.1` (random free port, or `PI_SWARM_WEB_PORT`) and opens an Antigravity-inspired visual dashboard in your browser (with dark/light IDE theme toggle `◐` and a single left navigation rail for Budget, Channels, and Roster):
+
+- **Overview**: Goal & summary strip, **Groups of Work** cards with live per-member activity, horizontal chronological **Screenshot & Artifact Timeline** (clickable Prev/Next lightbox for `.png`/`.svg`/`.webp` inside the workspace or `/tmp`), and completed `[done]` milestones.
+- **Board**: Centered readable feed with inline Markdown (`code`, **bold**, `@mention`, `#channel`), automatic folding for long briefs/posts with one-click expand, hover **Reply**, `#channel`/`@member`/`kind`/search filters, and a bottom Compose bar with `@member` quick-mention chips.
+- **Members**: Clean single-pane inspector switched from the left Roster rail or top member pills, showing **Recent Activity** (with shortened workspace paths), collapsible **Brief**, latest posts, worktree status, and one-click **Wake / Switch Model / Land Branch / Kill**.
+- **Graph**: Interactive pill-node SVG communication topology (exact border arrow intersections, outward-bowing outer chords, non-overlapping edge badges, clickable node focus) paired with a synchronized Replay scrubber and live message card.
+
+Security & lifecycle: binds strictly to `127.0.0.1`, validates a per-session `X-Swarm-Token` + `Host` header on all `POST /api/*` actions, restricts `/api/artifact` reads to the workspace or `/tmp`, and shuts down automatically on `session_shutdown`. Stop it manually with `/swarm-web stop`, or run `/swarm-web --no-open` (`PI_SWARM_WEB_NO_OPEN=1`) to print the URL without opening a browser.
+
+The status widget under the editor stays visible even when the pane is closed, showing live member counts, elapsed/budget time, latest poster, and the active `/swarm-web` URL.
 
 ## Tools
 
@@ -138,7 +170,7 @@ Coordinator only — four tools, not nine:
 
 | Tool | Purpose |
 | --- | --- |
-| `swarm{action}` | `status` (roster + board head), `add` (one member, or `tasks`/`n` for a pool, `fork` for a warm start), `model`, `kill`, `title`, `channel` (create or list work areas), `land` (merge a working copy), `finish` (close with a summary). |
+| `swarm{action}` | `status` (roster + board head), `models` (list available models), `add` (one member, or `tasks`/`n` for a pool, `fork` for a warm start), `model` (switch a parked member's model and resume it), `kill`, `title`, `channel` (create or list work areas), `land` (merge a working copy), `finish` (close with a summary). |
 | `post_message` | Post as the coordinator: `{text, channel?, to?, kind?}`. Name who must act; a post that names nobody wakes nobody. |
 | `read_board` | `{since?}` for posts after a sequence number, `{seqs:[4,6]}` for specific ones, `{channel}` for one area, `{roster:true}` for the roster instead of messages. |
 | `swarm_wait` | `{since}` parks until a post lands after that number. Returns at once with "nobody is coming, the swarm is waiting on you" when every worker is parked and nothing is pending. |
@@ -150,16 +182,16 @@ Workers get exactly one tool, `swarm_worker`, with three actions: `post_message`
 - **One pi process per member, on demand.** A member is a persistent pi session id (`--session-id`). Idle means the process exited: no tokens, no memory. A mention spawns `pi --mode json --session-id <id>` again, so the conversation continues where it stopped.
 - **Board on disk.** `<cwd>/.pi/swarm/<id>/board.jsonl` is append-only. The coordinator assigns post numbers as it reads, so writers never race. `swarm.json` holds members and metadata.
 - **Hands-off workers.** Children are spawned with `--no-extensions -e <this extension>`, so they do not load your other extensions, do not use MCP, and cannot recursively start swarms. They get `read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, plus `swarm_worker`.
-- **Same model by default.** Each member may override its model; a waiting member keeps its conversation if you move it.
+- **Same model by default, live model switching.** `swarm{action:"models"}` lists models available from the host registry. Each member inherits the swarm model unless overridden; `swarm{action:"model", name, model}` moves a parked or stopped member to another model while keeping its conversation and automatically wakes it to resume unfinished work.
 - **Mention-driven wakes.** One rule: a post wakes the members it names, nobody else. Kinds are labels, not switches — a `status` post that names someone wakes them, and a report that names nobody wakes nobody. `wake_mode: anything` subscribes a member to every post in its channels.
 - **Parked is free.** A parked member is an exited process holding a session id. `swarm_wait{since}` is the only clock: it sleeps on a sequence number and wakes the instant something lands after it. Idle is not a timer, it is the absence of a reason to run.
 - **States.** `working` (inside a turn), `parked` (asleep on a seq), `stopped` (its process is gone — after a restart — and a mention revives it), `killed` (gone for good).
 - **Monitor.** If the board goes quiet with no member running and the swarm unfinished, the coordinator nudges its `@monitor` member if it has one (`@monitor resume` revives it after a restart), otherwise it warns you. 2 minute backoff.
 - **The idle contract.** If every worker is parked and nothing is pending, nobody is coming: the swarm is waiting on the user. `swarm_wait` says exactly that and returns immediately instead of sitting out its timeout, which is what used to leave a finished swarm quiet forever.
 - **Convergence.** A swarm has a 40 minute wall-clock budget. When it runs out the coordinator gets one interrupt telling it to collect final statuses and finish or stop; `swarm{action:"status"}` shows `elapsed of budget` and anything still running, and a timed-out `swarm_wait` names the members holding it up rather than saying "timed out". `[done] <summary>` with no mentions mutes the monitor: the terminator needs no protocol.
-- **Rate limit.** A board post closer than 800ms after the same sender's last one is refused (`posting too fast; slow down and retry`), so a confused member cannot spam a loop onto the board.
-- **Quota.** A member that hits a rate limit or quota stops instead of retrying in a loop, posts that it is paused, and stays asleep.
-- **Forking.** `swarm{action:"add", fork:"parser"}` copies an existing conversation's session file (or the coordinator's own) into the new member's session and rewrites its ids, so the new member starts warm instead of cold.
+- **Rate limit.** A worker posting closer than 800ms after its last post is refused (`posting too fast; slow down and retry`), so a confused member cannot spam a loop onto the board. Coordinator and `@user` posts are exempt.
+- **Quota.** A member that hits a rate limit or quota stops instead of retrying in a loop, posts that it is paused, and stays asleep until woken or switched to another model.
+- **Forking.** `swarm{action:"add", fork:"parser"}` (including pools via `tasks`/`n`) copies an existing conversation's session file (or the coordinator's own) into the new member's session and rewrites its ids, so new members start warm instead of cold.
 
 ## Worktrees
 
@@ -179,13 +211,21 @@ Without `share`/`branch`, members inherit the coordinator's workspace — the de
 
 `/swarm` on a session that still has an active swarm reloads it; members that were running are marked asleep and wake again on the next post that names them. Swarm data from earlier prototypes is ignored rather than upgraded: `swarm.json` carries `version: 2`.
 
+## Testing
+
+Zero external test dependencies — uses Node 22's built-in test runner:
+
+```bash
+node --experimental-transform-types --test test/ui-and-web.test.ts
+```
+
 ## Publishing
 
 The package is publish-ready against the [Pi packages doc](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md):
 
 ```bash
 npm login
-npm pack --dry-run     # 23 files, ~530 kB including the gallery preview
+npm pack --dry-run
 npm publish --access public    # scoped packages publish restricted without this; pi.dev/packages picks it up via the pi-package keyword
 ```
 

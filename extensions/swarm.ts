@@ -1,9 +1,23 @@
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Text } from "@earendil-works/pi-tui";
 import { SwarmManager } from "../src/manager.ts";
 import { coordinatorPrompt, kickoffPrompt } from "../src/prompts.ts";
 import { registerCoordinatorTools, registerWorkerTools } from "../src/tools.ts";
 import { SWARM_OVERLAY, SwarmPane } from "../src/ui.ts";
+import { SwarmWebServer } from "../src/web/server.ts";
+
+function openBrowserUrl(url: string): void {
+	try {
+		const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+		const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+		const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+		child.on("error", () => {});
+		child.unref();
+	} catch {
+		// opening a browser is best-effort
+	}
+}
 
 const ENTRY = fileURLToPath(import.meta.url);
 
@@ -31,6 +45,7 @@ export default function (pi: any) {
 	}
 
 	const manager = new SwarmManager(pi, ENTRY);
+	const webServer = new SwarmWebServer(manager);
 	registerCoordinatorTools(pi, manager);
 
 	pi.registerMessageRenderer("pi-swarm", (message: any, options: any, theme: any) => {
@@ -61,7 +76,7 @@ export default function (pi: any) {
 	// ------------------------------------------------------------------ commands
 
 	pi.registerCommand("swarm", {
-		description: "Start a swarm for a task: /swarm <task> (also: /swarm status|stop|ui)",
+		description: "Start a swarm for a task: /swarm <task> (also: /swarm status|stop|ui|web)",
 		handler: async (args: string, ctx: any) => {
 			manager.attach(ctx);
 			const input = args.trim();
@@ -83,6 +98,10 @@ export default function (pi: any) {
 				await openPane(ctx);
 				return;
 			}
+			if (sub === "web" || sub.startsWith("web ")) {
+				await handleWeb(input.slice(3).trim(), ctx);
+				return;
+			}
 
 			try {
 				const meta = await manager.create(input, ctx);
@@ -95,10 +114,18 @@ export default function (pi: any) {
 	});
 
 	pi.registerCommand("swarm-ui", {
-		description: "Open the live swarm pane (Board / Members / Graph)",
+		description: "Open the live TUI swarm console (Overview / Board / Members / Timeline)",
 		handler: async (_args: string, ctx: any) => {
 			manager.attach(ctx);
 			await openPane(ctx);
+		},
+	});
+
+	pi.registerCommand("swarm-web", {
+		description: "Open the local web swarm dashboard (Overview / Board / Members / SVG Graph & Replay)",
+		handler: async (args: string, ctx: any) => {
+			manager.attach(ctx);
+			await handleWeb(args.trim(), ctx);
 		},
 	});
 
@@ -110,13 +137,28 @@ export default function (pi: any) {
 		},
 	});
 
+	async function handleWeb(args: string, ctx: any): Promise<string> {
+		const lower = args.toLowerCase();
+		if (lower === "stop" || lower === "close") {
+			await webServer.stop();
+			ctx.ui.notify("Swarm web dashboard stopped.", "info");
+			return "";
+		}
+		const { url } = await webServer.start();
+		const noOpen = lower.includes("--no-open") || process.env.PI_SWARM_WEB_NO_OPEN === "1";
+		if (!noOpen) openBrowserUrl(url);
+		ctx.ui.notify(`Swarm web dashboard: ${url} (stop with /swarm-web stop)`, "info");
+		return url;
+	}
+
 	async function openPane(ctx: any): Promise<void> {
 		if (ctx.mode !== "tui") {
 			ctx.ui.notify(manager.statusText(), "info");
 			return;
 		}
 		await ctx.ui.custom(
-			(tui: any, theme: any, keybindings: any, done: (value?: string) => void) => new SwarmPane(manager, tui, theme, keybindings, done),
+			(tui: any, theme: any, keybindings: any, done: (value?: string) => void) =>
+				new SwarmPane(manager, tui, theme, keybindings, done, () => handleWeb("", ctx)),
 			{
 				overlay: true,
 				overlayOptions: { ...SWARM_OVERLAY, minWidth: 46 },
@@ -141,6 +183,7 @@ export default function (pi: any) {
 	});
 
 	pi.on("session_shutdown", () => {
+		void webServer.stop();
 		manager.dispose();
 	});
 }
