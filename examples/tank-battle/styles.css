@@ -258,21 +258,24 @@ body {
 }
 
 #sysbtns {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(56px, 1fr));
   gap: 6px;
   justify-self: center;
   align-self: end;
 }
 
 #sysbtns .sysbtn {
-  min-width: 58px;
-  padding: 9px 10px;
+  min-width: 56px;
+  min-height: 44px; /* 44px touch target even though the label is small */
+  padding: 8px 10px;
   font-size: 12px;
   letter-spacing: 0.06em;
   color: #a4b0c2;
   border-radius: 10px;
 }
+
+#sysbtns .sysbtn[data-action="mute"] { grid-column: 1 / -1; }
 
 #sysbtns .sysbtn.is-down {
   color: #e6fbff;
@@ -354,6 +357,15 @@ body {
   #hud .hud-top,
   #hud .hud-keys,
   #hud .hud-note { grid-column: 1 / -1; }
+
+  /* Order blocks by what a player needs mid-game: enemies left and lives/stage
+     outrank the big score number, so neither falls under the fold on a phone. */
+  #hud .hud-brand { order: 1; }
+  #hud .hud-top { order: 2; }
+  #hud .hud-enemies { order: 3; }
+  #hud .hud-meta { order: 4; }
+  #hud .hud-score { order: 5; }
+  #hud .hud-note { order: 6; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -361,4 +373,11 @@ body {
   #dpad .pad.is-down,
   #sysbtns .sysbtn.is-down,
   #btn-fire.is-down { transform: none; }
+}
+
+/* ---- phones: trim the panel so state + enemies left fit the first screen ---- */
+@media (max-width: 480px) {
+  #hud { padding: 14px; gap: 10px; }
+  #hud .hud-score { padding: 10px 12px; gap: 4px; }
+  #hud .hud-num { font-size: 27px; }
 }
