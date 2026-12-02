@@ -10,36 +10,66 @@ An Antigravity-style `/swarm` for [pi](https://pi.dev): one coordinator conversa
 
 A swarm is not a subagent fan-out. Subagents are focused side tasks. A swarm splits a broad task into clean, non-colliding pieces and keeps every piece talking through a single board, so you can see the whole thing work.
 
-## Install
+## Usage
 
 It is a [pi package](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md): `package.json` carries a `pi` manifest, the extension lives in `extensions/`, and the skills and prompt templates are declared next to it.
 
+So there are three ways in, and they all install the same thing. Pick by how you want to track it; today only git and a local checkout work, for the reason under npm.
+
+### From git
+
 ```bash
-# from npm, pinned
-pi install npm:pi-swarm@0.0.1
-# from git
 pi install git:github.com/javen-yan/pi-swarm@v0.0.1
-# from a local checkout (personal settings)
-pi install ./pi-swarm
-# project-local
-pi install ./pi-swarm --project
-# one invocation, nothing saved
-pi -e ./pi-swarm
 ```
 
-`pi list` shows what is installed, `pi update --extensions` moves to the newest version, `pi remove pi-swarm` drops it. Development shortcut: symlink the checkout into the auto-discovered directory and edit in place —
+Start here: this is the door that works today. You follow the repository and choose the ref — swap `@v0.0.1` for a branch or a newer tag, and the owner for your fork.
+
+### From a local checkout
+
+```bash
+git clone git@github.com:javen-yan/pi-swarm.git          # with SSH keys
+git clone https://github.com/javen-yan/pi-swarm.git      # https, no keys
+pi install ./pi-swarm
+pi install ./pi-swarm --local   # project settings instead of personal
+```
+
+Clone one way or the other, then install from the checkout.
+
+For hacking on the package: your working copy is what pi loads, so edits show up without republishing. `--local` writes the declaration to `.pi/settings.json`, so the install travels with the repository rather than with you.
+
+One invocation, nothing saved: `pi -e ./index.ts` loads the extension straight from the checkout for a single command and leaves no install behind.
+
+Development shortcut — symlink the checkout into an auto-discovered directory and edit in place:
 
 ```bash
 ln -sfn "$PWD" ~/.pi/agent/extensions/pi-swarm
 ```
 
-Anything loaded from an auto-discovered location hot-reloads with `/reload`; a package pinned at a version does not change under you.
+### From npm
+
+```bash
+pi install npm:@javen-yan/pi-swarm@0.0.1
+```
+
+The bare name `pi-swarm` on npm belongs to an unrelated project; ours is scoped and not published yet, so this door is not live. Until then, use git or a local checkout. Once `npm publish` has run, this is the door for a fixed version and no repository to follow.
+
+### After installing
+
+```bash
+pi list                              # what is installed, as exact source strings
+pi update --extensions               # upgrade installed extensions
+pi remove npm:@javen-yan/pi-swarm    # uninstall; use the source pi list prints
+```
+
+Anything loaded from an auto-discovered location hot-reloads with `/reload`; a package pinned at a version does not change under you, so upgrading it is a deliberate act.
+
+Needs Node 22+ (see `engines`) and a pi new enough to load packages (1.7+).
 
 ### Package layout
 
 ```text
 package.json          pi manifest: extensions, skills, prompts, changelogPath; pi-package keyword
-extensions/swarm.ts   the extension (index.ts re-exports it for `-e ./index.ts`)
+extensions/swarm.ts   the extension (index.ts is a compatibility shim for a direct file load)
 src/                  manager, board store, runner, tools, prompts, pane (internal)
 skills/swarm/         the coordination doctrine, with references/brief-templates.md
 prompts/              /swarm-plan and /swarm-review templates
@@ -49,7 +79,7 @@ CHANGELOG.md          shown by pi after upgrading
 
 `@earendil-works/pi-tui` and `typebox` are `peerDependencies: "*"` — the host provides them, the package never installs its own copy.
 
-## Use
+## Using it
 
 ```text
 /swarm migrate the auth module to the new session store, add tests, keep the public API
@@ -156,7 +186,7 @@ The package is publish-ready against the [Pi packages doc](https://github.com/ea
 ```bash
 npm login
 npm pack --dry-run     # 23 files, ~530 kB including the gallery preview
-npm publish            # pi.dev/packages picks it up via the pi-package keyword
+npm publish --access public    # scoped packages publish restricted without this; pi.dev/packages picks it up via the pi-package keyword
 ```
 
 Before the first publish, bump `version` together with a `## [x.y.z]` heading in `CHANGELOG.md` — Pi shows entries newer than the version it last saw. `pi.image` is the gallery preview, pointing at `assets/preview.png` in the repository; the same file ships inside the tarball, so switch it to the relative path `./assets/preview.png` if the gallery prefers a packaged asset.

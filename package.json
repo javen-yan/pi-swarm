@@ -1,5 +1,5 @@
 {
-  "name": "pi-swarm",
+  "name": "@javen-yan/pi-swarm",
   "version": "0.0.1",
   "description": "Antigravity-style /swarm for pi: named workers on one channel-aware board, a verifier, and a live swarm pane",
   "type": "module",
