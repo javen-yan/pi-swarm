@@ -303,7 +303,7 @@ export function createLevel(stage) {
     attempts = thin + 1;
     const candidate = buildGrid(st, thin);
     if (connected(candidate, cols, rows)) { grid = candidate; break; }
-    if (thin === MAX_ATTEMPTS - 2) grid = candidate; // remember the last one to carve
+    grid = candidate; // keep the latest so the repair pass below has something to work with
   }
 
   // Belt and braces: carve a corridor to anything still cut off.
@@ -500,8 +500,6 @@ export function fortifyBase(level, on, ms) {
 }
 
 // ---------------------------------------------------------------- rendering
-
-const TILE2 = TILE * TILE;
 
 // One cache entry per level: baked floor, animated water atlas, baked cover.
 const caches = new WeakMap();

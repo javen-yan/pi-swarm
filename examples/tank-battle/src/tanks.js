@@ -311,13 +311,14 @@ function freeSpot(game, x, y) {
 /* ------------------------------------------------------------ player motion */
 
 // Turning: prefer the lane centre (16 + 32k) so a 28px hull can enter a 32px
-// corridor, but never teleport further than 9px.
+// corridor. Capped at 5px so the nudge is invisible; anything bigger is handled
+// by assistCorner() as a slide once the hull actually gets wedged.
 function snapPlayerTurn(game, p, dir) {
   const axis = (dir === 'up' || dir === 'down') ? 'x' : 'y';
   const cur = p[axis];
   const lane = laneCenter(cur);
   const cands = [];
-  if (Math.abs(lane - cur) <= 9) cands.push(lane);
+  if (Math.abs(lane - cur) <= 5) cands.push(lane);
   cands.push(cur);
   for (const c of cands) {
     const nx = axis === 'x' ? c : p.x;
@@ -995,7 +996,14 @@ function enemyDecide(game, e) {
       if (isFinite(cd) && cd < digCost) { digCost = cd; digDir = dir; }
       continue;
     }
-    if (code === T_STEEL || code === T_WATER || code === T_BASE) continue;
+    // The eagle itself: when it is the objective, standing next to it IS the
+    // destination. Treat it like the cheapest possible dig so the hull stops,
+    // faces it and fires instead of sliding past the bunker forever.
+    if (code === T_BASE) {
+      if (ai.goal === 'base' && digCost > 0) { digCost = 0; digDir = dir; }
+      continue;
+    }
+    if (code === T_STEEL || code === T_WATER) continue;
     if (tileHasTank(game, e, nx, ny)) continue;
     if (!anyDir) { anyDir = dir; anyX = nx; anyY = ny; }
 
@@ -1138,8 +1146,13 @@ function updatePlayer(game, dt) {
   }
 
   // fire on the edge key only: input.js puts ' ' in pressed per keydown.
-  // A short buffer keeps a tap pressed during cooldown from being eaten.
+  // A short buffer keeps a tap pressed during cooldown from being eaten, and a
+  // *held* fire key (keyboard auto-repeat or the touch pad) keeps the buffer
+  // topped up so holding really does mean hold-to-shoot.
+  const keys = game.keys;
+  const heldFire = !!keys && typeof keys.has === 'function' && (keys.has(' ') || keys.has('fire'));
   if (game.pressed && (game.pressed.has(' ') || game.pressed.has('fire'))) p.fireBuffer = 170;
+  else if (heldFire) p.fireBuffer = Math.max(p.fireBuffer, 40);
   if (p.fireBuffer > 0) {
     p.fireBuffer = Math.max(0, p.fireBuffer - dt);
     if (p.cooldownLeft <= 0 && fire(game, p, 'player')) p.fireBuffer = 0;

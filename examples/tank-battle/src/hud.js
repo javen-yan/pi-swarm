@@ -5,7 +5,7 @@ import { PALETTE, VIEW_W, VIEW_H, RULES } from './config.js';
 const FONT = 'system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 const STYLE_ID = 'hud-style';
 
-const MAX_LIFE_ICONS = 8;
+const MAX_LIFE_ICONS = 6;
 const TOTAL_ENEMIES = Math.max(1, Math.round(RULES.enemiesPerStage || 16));
 const ENEMY_COLS = 8;
 const TOTAL_STAGES = Math.max(1, Math.round(RULES.stages || 3));
@@ -61,7 +61,7 @@ const CSS = `
 #hud .hud-score{gap:6px;padding:12px 13px;border-radius:14px;border:1px solid rgba(34,211,238,.18);
   background:linear-gradient(180deg,rgba(34,211,238,.08),rgba(34,211,238,.02))}
 #hud .hud-score-main{display:flex;align-items:flex-end;justify-content:space-between;gap:10px}
-#hud .hud-num{font-size:31px;font-weight:700;line-height:.95;color:${PALETTE.accent};
+#hud .hud-num{font-size:31px;font-weight:700;line-height:1.12;color:${PALETTE.accent};
   font-variant-numeric:tabular-nums;letter-spacing:.02em;text-shadow:0 0 18px rgba(34,211,238,.35)}
 #hud .hud-score-hi{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
   padding-top:6px;border-top:1px solid rgba(148,163,184,.14)}
@@ -236,7 +236,7 @@ export function mountHud(rootEl) {
   rootEl.appendChild(meta);
 
   // enemies left: icon grid
-  const enemyBlock = el(doc, 'section', 'hud-block');
+  const enemyBlock = el(doc, 'section', 'hud-block hud-enemies');
   const eHead = el(doc, 'div', 'hud-enemies-head');
   eHead.appendChild(el(doc, 'span', 'hud-k', '剩余敌军'));
   eHead.appendChild(id(el(doc, 'span', 'hud-v', String(TOTAL_ENEMIES)), 'hud-enemies'));
@@ -266,9 +266,14 @@ export function mountHud(rootEl) {
   }
   rootEl.appendChild(keys);
 
+  // Built as DOM nodes rather than innerHTML so the markup is always balanced.
   const note = el(doc, 'p', 'hud-note');
-  note.innerHTML = '任务：守住底部鹰徽，消灭全部敌军坦克。'
-    + '<span class="hud-touch-only"> 触屏用下方十字键移动，<b>开火</b>按钮射击。</span>';
+  note.appendChild(doc.createTextNode('任务：守住底部鹰徽，消灭全部敌军坦克。'));
+  const touchNote = el(doc, 'span', 'hud-touch-only');
+  touchNote.appendChild(doc.createTextNode(' 触屏用下方十字键移动，'));
+  touchNote.appendChild(el(doc, 'b', null, '开火'));
+  touchNote.appendChild(doc.createTextNode('按钮射击。'));
+  note.appendChild(touchNote);
   rootEl.appendChild(note);
 
   refs = collect(rootEl);
@@ -405,22 +410,25 @@ function nowMs() {
   return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 }
 
-let reducedCache = null;
+let reducedMql = null;
 function reduced() {
-  if (reducedCache != null) return reducedCache;
-  reducedCache = false;
-  try {
-    if (typeof window !== 'undefined' && window.matchMedia) {
-      reducedCache = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    }
-  } catch { /* no matchMedia */ }
-  return reducedCache;
+  if (reducedMql === null) {
+    try {
+      reducedMql = (typeof window !== 'undefined' && window.matchMedia)
+        ? window.matchMedia('(prefers-reduced-motion: reduce)') : false;
+    } catch { reducedMql = false; }
+  }
+  return !!(reducedMql && reducedMql.matches);
 }
 
+let coarseMql = null;
 function isTouchLike() {
   try {
     if (typeof window === 'undefined') return false;
-    if (window.matchMedia && window.matchMedia('(hover: none)').matches) return true;
+    if (coarseMql === null) {
+      coarseMql = window.matchMedia ? window.matchMedia('(hover: none)') : false;
+    }
+    if (coarseMql && coarseMql.matches) return true;
     return window.innerWidth <= 900;
   } catch { return false; }
 }
@@ -508,8 +516,8 @@ function panel(ctx, w, h, top, accent) {
 }
 
 // eyebrow: small tracked caption at the top of a panel
-function eyebrow(ctx, str, cx, y, color) {
-  text(ctx, str, cx, y, { size: 12, color: color || PALETTE.hudDim, spacing: 5 });
+function eyebrow(ctx, str, cx, y, color, size) {
+  text(ctx, str, cx, y, { size: size || 12, color: color || PALETTE.hudDim, spacing: 5 });
 }
 
 // label left / value right, with a hairline underneath. Returns the next baseline.
@@ -534,16 +542,16 @@ function statColumn(ctx, x, y, label, value, opt) {
 }
 
 // One-shot "new record" stamp. Pops in over ~620ms, then holds. Never blinks.
-function recordBadge(ctx, cx, y) {
+function recordBadge(ctx, cx, y, scale) {
   const elapsed = nowMs() - modeStamp;
   const k = reduced() ? 1 : Math.min(1, Math.max(0, elapsed / 620));
   const e = 1 - Math.pow(1 - k, 3);
-  const s = reduced() ? 1 : 0.86 + 0.14 * e;
+  const s = (reduced() ? 1 : 0.86 + 0.14 * e) * (scale || 1);
 
   const label = '新纪录';
-  ctx.font = `700 14px ${FONT}`;
+  ctx.font = `700 ${Math.round(14 * (scale || 1))}px ${FONT}`;
   const tw = ctx.measureText(label).width;
-  const w = tw + 36, h = 27;
+  const w = tw + 36 * (scale || 1), h = 27 * (scale || 1);
 
   ctx.save();
   ctx.globalAlpha = reduced() ? 1 : 0.1 + 0.9 * e;
@@ -555,7 +563,9 @@ function recordBadge(ctx, cx, y) {
   ctx.lineWidth = 1;
   ctx.strokeStyle = tint(PALETTE.base, 0.6);
   ctx.stroke();
-  text(ctx, label, 0, 5, { size: 14, weight: 700, color: PALETTE.base, spacing: 2 });
+  text(ctx, label, 0, 5 * (scale || 1), {
+    size: Math.round(14 * (scale || 1)), weight: 700, color: PALETTE.base, spacing: 2,
+  });
   ctx.restore();
 }
 
@@ -728,6 +738,176 @@ function victoryOverlay(ctx, game) {
   text(ctx, '按 R 再来一局 · Enter 亦可', cx, p.y + 308, { size: 18, spacing: 2, color: PALETTE.accent });
 }
 
+/* -------------------------------------------------------------------------- *
+ * Compact overlays.
+ *
+ * The canvas is always 832 internal px, but on a phone it is only ~350 CSS px
+ * wide, so a 13px game-space label renders at 5 CSS px. When the canvas is
+ * narrower than ~630 CSS px we switch to these variants: fewer lines, type
+ * scaled by `t = 832 / cssWidth` so it lands on the same *CSS* px as on desktop,
+ * and the panel takes the full canvas width. Layout is a top-down flow, so no
+ * two lines can ever collide.
+ * -------------------------------------------------------------------------- */
+
+function uiOf(ctx) {
+  let cssW = 0;
+  try {
+    const c = ctx && ctx.canvas;
+    if (c) cssW = c.clientWidth || (c.getBoundingClientRect ? c.getBoundingClientRect().width : 0) || 0;
+  } catch { cssW = 0; }
+  const k = cssW > 0 ? VIEW_W / cssW : 1;
+  const t = Math.max(1, Math.min(2.6, k));
+  return { k, t, compact: k >= 1.32 };
+}
+
+function titleCompact(ctx, game, t) {
+  const sz = (n) => Math.round(n * t);
+  const eyebrowSize = sz(11), titleSize = sz(40), subSize = sz(14), ctaSize = sz(18);
+  const y0 = sz(22);
+  const y1 = y0 + eyebrowSize + sz(42);
+  const y2 = y1 + sz(14);
+  const y3 = y2 + sz(26);
+  const y4 = y3 + sz(34);
+  const h = y4 + sz(24);
+  const top = sz(24);
+
+  dimScreen(ctx, 0.8);
+  const p = panel(ctx, VIEW_W - 48, h, top, PALETTE.accent);
+  const cx = p.cx;
+
+  eyebrow(ctx, '经典街机 · 单人对战', cx, p.y + y0, PALETTE.hudDim, eyebrowSize);
+  ctx.save();
+  ctx.shadowColor = tint(PALETTE.accent, 0.3);
+  ctx.shadowBlur = sz(18);
+  text(ctx, '坦克大战', cx, p.y + y1, { size: titleSize, weight: 700, color: PALETTE.hudText, spacing: sz(4) });
+  ctx.restore();
+  rule(ctx, cx, p.y + y2, sz(180));
+  text(ctx, '守住底部鹰徽 · 消灭全部敌军', cx, p.y + y3, { size: subSize, color: '#a4b0c2', spacing: 1 });
+
+  const pulse = reduced() ? 1 : 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(nowMs() / 640));
+  text(ctx, '按 Enter 开始', cx, p.y + y4, {
+    size: ctaSize, weight: 600, spacing: 2, color: tint(PALETTE.accent, pulse),
+  });
+}
+
+function pausedCompact(ctx, game, t) {
+  const sz = (n) => Math.round(n * t);
+  const eyebrowSize = sz(11), titleSize = sz(26), hintSize = sz(15), infoSize = sz(11);
+  const y0 = sz(22);
+  const y1 = y0 + eyebrowSize + sz(30);
+  const y2 = y1 + sz(12);
+  const y3 = y2 + sz(28);
+  const y4 = y3 + sz(26);
+  const h = y4 + sz(20);
+
+  dimScreen(ctx, 0.56);
+  const p = panel(ctx, VIEW_W - 96, h, sz(30), PALETTE.accent);
+  const cx = p.cx;
+
+  eyebrow(ctx, '战场冻结', cx, p.y + y0, PALETTE.hudDim, eyebrowSize);
+  text(ctx, '暂停', cx, p.y + y1, { size: titleSize, weight: 700, color: PALETTE.hudText, spacing: sz(5) });
+  rule(ctx, cx, p.y + y2, sz(120));
+  text(ctx, '按 P 或 Esc 继续', cx, p.y + y3, { size: hintSize, spacing: 1, color: PALETTE.accent });
+  text(ctx, `第 ${num(game.stage, 1)} 关 · 剩余 ${enemiesLeft(game, 'playing')} 辆敌军`, cx, p.y + y4, {
+    size: infoSize, color: PALETTE.hudDim, spacing: 1,
+  });
+}
+
+function stageClearCompact(ctx, game, t) {
+  const sz = (n) => Math.round(n * t);
+  const eyebrowSize = sz(11), titleSize = sz(24), labelSize = sz(12), valueSize = sz(16), hintSize = sz(11);
+  const y0 = sz(22);
+  const y1 = y0 + eyebrowSize + sz(28);
+  const y2 = y1 + sz(12);
+  const y3 = y2 + sz(26);
+  const rowGap = sz(26);
+  const y5 = y3 + rowGap * 2 + sz(6);
+  const y6 = y5 + sz(34);
+  const h = y6 + sz(18);
+
+  const stage = Math.min(TOTAL_STAGES, num(game.stage, 1));
+  const score = num(game.score, 0);
+  const gained = Math.max(0, score - stageBase);
+
+  dimScreen(ctx, 0.66);
+  const p = panel(ctx, VIEW_W - 96, h, sz(26), PALETTE.accent);
+  const cx = p.cx;
+
+  eyebrow(ctx, `关卡通过 · ${stage} / ${TOTAL_STAGES}`, cx, p.y + y0, PALETTE.hudDim, eyebrowSize);
+  text(ctx, `第 ${stage} 关完成`, cx, p.y + y1, {
+    size: titleSize, weight: 700, color: PALETTE.accent, spacing: sz(2),
+  });
+  rule(ctx, cx, p.y + y2, sz(150));
+
+  const x1 = p.x + sz(28), x2 = p.x + p.w - sz(28);
+  let y = p.y + y3;
+  statRow(ctx, x1, x2, y, '本关得分', `+${gained}`, {
+    labelSize, valueSize, valueColor: PALETTE.base, gap: rowGap,
+  });
+  y += rowGap;
+  statRow(ctx, x1, x2, y, '累计总分', score, { labelSize, valueSize, gap: rowGap });
+
+  const bw = sz(200), bx = cx - bw / 2, by = y + sz(16);
+  roundRect(ctx, bx, by, bw, sz(5), 3);
+  ctx.fillStyle = 'rgba(34,211,238,0.14)';
+  ctx.fill();
+  const k = Math.max(0, Math.min(1, (nowMs() - modeStamp) / STAGE_CLEAR_MS));
+  if (1 - k > 0.002) {
+    roundRect(ctx, bx, by, Math.max(sz(4), bw * (1 - k)), sz(5), 3);
+    ctx.fillStyle = PALETTE.accent;
+    ctx.fill();
+  }
+
+  text(ctx, '2 秒后进入下一关', cx, p.y + y6, { size: hintSize, color: '#a4b0c2', spacing: 1 });
+}
+
+function endCompact(ctx, game, t, win) {
+  const sz = (n) => Math.round(n * t);
+  const accent = win ? PALETTE.base : PALETTE.danger;
+  const eyebrowSize = sz(11), titleSize = sz(26), labelSize = sz(12), valueSize = sz(17), hintSize = sz(12);
+  const y0 = sz(22);
+  const y1 = y0 + eyebrowSize + sz(28);
+  const y2 = y1 + sz(12);
+  const y3 = y2 + sz(28);
+  const rowGap = sz(28);
+  const y5 = y3 + rowGap * 3;
+  const y6 = y5 + sz(14);
+  const h = y6 + sz(18);
+
+  dimScreen(ctx, win ? 0.7 : 0.68);
+  const p = panel(ctx, VIEW_W - 96, h, sz(26), accent);
+  const cx = p.cx;
+  const score = num(game.score, 0);
+
+  eyebrow(ctx, win ? `全线推进 · ${TOTAL_STAGES} / ${TOTAL_STAGES}` : '任务失败', cx, p.y + y0,
+    tint(accent, 0.85), eyebrowSize);
+  ctx.save();
+  ctx.shadowColor = tint(accent, 0.35);
+  ctx.shadowBlur = sz(16);
+  text(ctx, win ? '全部通关' : '游戏结束', cx, p.y + y1, {
+    size: titleSize, weight: 700, color: accent, spacing: sz(4),
+  });
+  ctx.restore();
+  rule(ctx, cx, p.y + y2, sz(150), tint(accent, 0.6));
+
+  if (endRecord) recordBadge(ctx, p.x + p.w - sz(46), p.y + sz(26), t * 0.62);
+
+  const x1 = p.x + sz(28), x2 = p.x + p.w - sz(28);
+  let y = p.y + y3;
+  statRow(ctx, x1, x2, y, '最终得分', score, { labelSize, valueSize, gap: rowGap });
+  y += rowGap;
+  statRow(ctx, x1, x2, y, '最高分', num(game.hiScore, 0),
+    { labelSize, valueSize: sz(13), valueColor: PALETTE.hudDim, gap: rowGap });
+  y += rowGap;
+  statRow(ctx, x1, x2, y, win ? '通关关卡' : '到达关卡',
+    win ? `${TOTAL_STAGES} / ${TOTAL_STAGES}` : `第 ${Math.min(TOTAL_STAGES, num(game.stage, 1))} 关`,
+    { labelSize, valueSize: sz(13), valueColor: PALETTE.hudDim, gap: rowGap });
+
+  text(ctx, win ? '按 R 再来一局' : '按 R 重新开始', cx, p.y + y6, {
+    size: hintSize, spacing: 1, color: PALETTE.accent,
+  });
+}
+
 export function drawOverlay(ctx, game) {
   if (!ctx || typeof ctx.fillRect !== 'function' || !game) return;
   const mode = typeof game.mode === 'string' ? game.mode : 'title';
@@ -742,8 +922,19 @@ export function drawOverlay(ctx, game) {
 
   if (mode === 'playing') return; // nothing over live gameplay
 
+  const ui = uiOf(ctx);
   ctx.save();
   try {
+    if (ui.compact) {
+      switch (mode) {
+        case 'paused': pausedCompact(ctx, game, ui.t); break;
+        case 'stageclear': stageClearCompact(ctx, game, ui.t); break;
+        case 'gameover': endCompact(ctx, game, ui.t, false); break;
+        case 'victory': endCompact(ctx, game, ui.t, true); break;
+        case 'title': default: titleCompact(ctx, game, ui.t); break;
+      }
+      return;
+    }
     switch (mode) {
       case 'paused': pausedOverlay(ctx, game); break;
       case 'stageclear': stageClearOverlay(ctx, game); break;
