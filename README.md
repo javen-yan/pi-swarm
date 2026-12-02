@@ -23,10 +23,10 @@ So there are three ways in, and they all install the same thing. Pick by how you
 ### From git
 
 ```bash
-pi install git:github.com/javen-yan/pi-swarm@v0.0.1
+pi install git:github.com/javen-yan/pi-swarm@v0.1.0
 ```
 
-Start here: this is the door that works today. You follow the repository and choose the ref — swap `@v0.0.1` for a branch or a newer tag, and the owner for your fork.
+You follow the repository and choose the ref — swap `@v0.1.0` for a branch or a newer tag, and the owner for your fork.
 
 ### From a local checkout
 
@@ -52,10 +52,10 @@ ln -sfn "$PWD" ~/.pi/agent/extensions/pi-swarm
 ### From npm
 
 ```bash
-pi install npm:@javen-yan/pi-swarm@0.0.1
+pi install npm:@javen-yan/pi-swarm@0.1.0
 ```
 
-The bare name `pi-swarm` on npm belongs to an unrelated project; ours is scoped and not published yet, so this door is not live. Until then, use git or a local checkout. Once `npm publish` has run, this is the door for a fixed version and no repository to follow.
+Scoped package on npm — install a fixed version without tracking the git repository.
 
 ### After installing
 

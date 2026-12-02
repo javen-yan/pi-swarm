@@ -1,4 +1,5 @@
 node_modules/
 .pi/swarm/
+examples/
 *.tgz
 .DS_Store

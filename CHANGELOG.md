@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0] - 2026-12-02
 
 ### AGY Parity & Orchestration
 - Added `swarm{action:"models"}` to list available models from the host registry.
@@ -10,8 +10,13 @@
 
 ### Dual-Track UI (`/swarm-ui` & `/swarm-web`)
 - Extracted shared `SwarmSnapshot` ViewModel (`src/ui-model.ts`) with Overview, Work Groups, budget progress, `[done]` milestones, artifact/screenshot extraction, and communication graph computation.
-- Refactored `/swarm-ui` into a 4-view (`Overview`, `Board`, `Members`, `Timeline`) responsive Master-Detail TUI console with `#channel` & alert filtering, inline compose (`p`/`r`), member actions (`w` wake, `m` land, `x` kill, `S` stop), synced Timeline replay preview, and fixed `Members` scroll reveal.
-- Added zero-dependency `/swarm-web` local HTTP + SSE dashboard (`127.0.0.1` + per-session token) featuring Overview cards, artifact/screenshot lightbox gallery, live Board with compose bar, Member Inspector, and interactive SVG communication graph with Replay scrubber.
+- Refactored `/swarm-ui` into a 4-view (`Overview`, `Board`, `Members`, `Timeline`) responsive Master-Detail TUI console with `#channel` & alert filtering, inline compose (`p`/`r`), member actions (`w` wake, `m` land, `x` kill, `S` stop), thin-bar Timeline replay preview, workspace path shortening, and fixed `Members` scroll reveal.
+- Added zero-dependency `/swarm-web` local HTTP + SSE dashboard (`127.0.0.1` + per-session token, dark/light theme) featuring AGY-style Overview cards, chronological artifact/screenshot lightbox timeline, collapsible Markdown Board with compose & Reply, single-pane Member Inspector with model switching, and geometry-accurate pill-node SVG communication graph with Replay scrubber.
+
+### Performance
+- Workers automatically default to `medium` thinking when the coordinator runs `high`/`xhigh` (overridable via `PI_SWARM_WORKER_THINKING` or `add{thinking}`).
+- Upgraded `BoardStore.reload()` to byte-offset incremental tailing and added `fs.watch` event-driven routing with 100ms ring coalescing.
+- Suppressed stale `pendingSeq` re-wakes when a worker already posted after that sequence during its turn, updated kickoff prompts for parallel initial `add` calls, and added `SwarmSnapshot` caching.
 
 ## [0.0.1] - 2026-12-02
 
