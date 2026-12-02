@@ -1,6 +1,6 @@
 {
   "name": "@javen-yan/pi-swarm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Antigravity-style /swarm for pi: named workers on one channel-aware board, a verifier, interactive /swarm-ui TUI console, and zero-dependency /swarm-web dashboard",
   "type": "module",
   "license": "MIT",

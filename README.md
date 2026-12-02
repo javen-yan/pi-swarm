@@ -2,6 +2,10 @@
 
 An Antigravity-style `/swarm` for [pi](https://pi.dev): one coordinator conversation, named workers, one channel-aware board, a verifier, an interactive TUI console (`/swarm-ui`), and a zero-dependency local Web dashboard (`/swarm-web`).
 
+[![npm version](https://img.shields.io/npm/v/%40javen-yan%2Fpi-swarm?style=flat-square)](https://www.npmjs.com/package/@javen-yan/pi-swarm)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Node >=22](https://img.shields.io/badge/Node-%3E%3D22-brightgreen?style=flat-square)](package.json)
+
 ![The TUI console, Board split view](assets/preview.png)
 
 | TUI · Members | TUI · Timeline |
@@ -14,91 +18,45 @@ An Antigravity-style `/swarm` for [pi](https://pi.dev): one coordinator conversa
 
 A swarm is not a subagent fan-out. Subagents are focused side tasks. A swarm splits a broad task into clean, non-colliding pieces and keeps every piece talking through a single board, so you can see the whole thing work.
 
-## Usage
-
-It is a [pi package](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md): `package.json` carries a `pi` manifest, the extension lives in `extensions/`, and the skills and prompt templates are declared next to it.
-
-So there are three ways in, and they all install the same thing. Pick by how you want to track it; today only git and a local checkout work, for the reason under npm.
-
-### From git
+## Install
 
 ```bash
-pi install git:github.com/javen-yan/pi-swarm@v0.1.0
+pi install npm:@javen-yan/pi-swarm
 ```
 
-You follow the repository and choose the ref — swap `@v0.1.0` for a branch or a newer tag, and the owner for your fork.
+That is the only required step. Requires Node 22+ and Pi 1.7+ (`@earendil-works/pi-tui` and `typebox` are provided by the Pi host as peer dependencies; zero runtime dependencies are installed).
 
-### From a local checkout
+<details>
+<summary>Other install options (project-local, git, local checkout, upgrade / uninstall)</summary>
 
 ```bash
-git clone git@github.com:javen-yan/pi-swarm.git          # with SSH keys
-git clone https://github.com/javen-yan/pi-swarm.git      # https, no keys
-pi install ./pi-swarm
-pi install ./pi-swarm --local   # project settings instead of personal
+# Project-local install (writes to .pi/settings.json)
+pi install npm:@javen-yan/pi-swarm --local
+
+# Install from GitHub (main or a specific tag)
+pi install git:github.com/javen-yan/pi-swarm@v0.1.1
+
+# One-shot load from a local checkout without installing
+git clone https://github.com/javen-yan/pi-swarm.git
+pi -e ./pi-swarm/index.ts
+
+# Manage installed package
+pi list
+pi update --extensions
+pi remove npm:@javen-yan/pi-swarm
 ```
 
-Clone one way or the other, then install from the checkout.
+</details>
 
-For hacking on the package: your working copy is what pi loads, so edits show up without republishing. `--local` writes the declaration to `.pi/settings.json`, so the install travels with the repository rather than with you.
+## Quick start
 
-One invocation, nothing saved: `pi -e ./index.ts` loads the extension straight from the checkout for a single command and leaves no install behind.
-
-Development shortcut — symlink the checkout into an auto-discovered directory and edit in place:
-
-```bash
-ln -sfn "$PWD" ~/.pi/agent/extensions/pi-swarm
-```
-
-### From npm
-
-```bash
-pi install npm:@javen-yan/pi-swarm@0.1.0
-```
-
-Scoped package on npm — install a fixed version without tracking the git repository.
-
-### After installing
-
-```bash
-pi list                              # what is installed, as exact source strings
-pi update --extensions               # upgrade installed extensions
-pi remove npm:@javen-yan/pi-swarm    # uninstall; use the source pi list prints
-```
-
-Anything loaded from an auto-discovered location hot-reloads with `/reload`; a package pinned at a version does not change under you, so upgrading it is a deliberate act.
-
-Needs Node 22+ (see `engines`) and a pi new enough to load packages (1.7+).
-
-### Package layout
-
-```text
-package.json          pi manifest: extensions, skills, prompts, changelogPath; pi-package keyword
-extensions/swarm.ts   the extension (index.ts is a compatibility shim for a direct file load)
-src/
-  manager.ts          orchestration, routing, wakes, worktrees, model switching, budget & monitor
-  store.ts            append-only board.jsonl + swarm.json persistence
-  runner.ts           on-demand pi worker subprocess runner
-  tools.ts            coordinator tools (swarm, post_message, read_board, swarm_wait) & swarm_worker
-  prompts.ts          coordinator, kickoff, worker brief/wake, and stall monitor prompts
-  ui-model.ts         shared SwarmSnapshot ViewModel (Overview, Groups, Budget, Artifacts, Graph)
-  ui.ts               interactive Master-Detail TUI console (/swarm-ui)
-  web/                zero-dependency local HTTP + SSE dashboard (/swarm-web: server.ts, page.ts)
-skills/swarm/         the coordination doctrine, with references/brief-templates.md
-prompts/              /swarm-plan and /swarm-review templates
-test/                 Node 22 built-in tests (node --experimental-transform-types --test)
-assets/               gallery previews
-CHANGELOG.md          shown by pi after upgrading
-```
-
-`@earendil-works/pi-tui` and `typebox` are `peerDependencies: "*"` — the host provides them, the package never installs its own copy.
-
-## Using it
+Run `/swarm <task>` inside Pi, then open either the TUI console or local Web dashboard:
 
 ```text
 /swarm migrate the auth module to the new session store, add tests, keep the public API
-/swarm status            # members, activity, usage
-/swarm-ui                # open the TUI console (same as /swarm ui)
+/swarm-ui                # open the interactive TUI console (same as /swarm ui)
 /swarm-web               # open the local web dashboard (same as /swarm web; --no-open | stop)
+/swarm status            # print roster, activity, budget and usage
 /swarm-stop              # stop the swarm, workers go to sleep
 ```
 
@@ -119,7 +77,7 @@ The package ships two skills that teach the model when and how to swarm:
 - `/skill:swarm` — the coordination doctrine: when a swarm beats a subagent, how to cut ownership boundaries, brief anatomy, verification, worktrees, failure modes.
 - `references/brief-templates.md` — copy-paste briefs for workers, worktree workers, pools, verifiers, monitors, plus a bad-versus-good pair.
 
-They are discovered from `~/.agents/skills/swarm` (symlinked to `skills/swarm`) and declared in `package.json` under `pi.skills`, so an npm install exposes them too. The coordinator prompt injected by the extension is intentionally narrower than the skill: the skill is for you and the surrounding conversation, the prompt is for the coordinator process.
+Declared in `package.json` under `pi.skills`, so `pi install` exposes them automatically without any manual symlinks. The coordinator prompt injected by the extension is intentionally narrower than the skill: the skill is for you and the surrounding conversation, the prompt is for the coordinator process.
 
 ## Prompt templates
 

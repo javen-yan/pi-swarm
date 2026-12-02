@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.1] - 2026-12-02
+
+- Streamlined `README.md` install and quick-start guide in standard Pi package style (`pi install npm:@javen-yan/pi-swarm`) and removed outdated local skill symlink instructions.
+- Verified automated GitHub Actions CI & tag-triggered npm Provenance release pipeline.
+
 ## [0.1.0] - 2026-12-02
 
 ### AGY Parity & Orchestration
