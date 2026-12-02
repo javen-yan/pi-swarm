@@ -1,0 +1,43 @@
+# Changelog
+
+## [0.0.1] - 2026-12-02
+
+First release, built on the model Antigravity's native swarm uses. Swarms written by earlier
+prototypes are ignored rather than upgraded: `swarm.json` carries `version: 2`.
+
+### Tools
+
+- Coordinator gets four tools: `swarm` (`action: status|add|model|kill|title|channel|land|finish`),
+  `post_message`, `read_board`, `swarm_wait`.
+- Every worker, verifier and monitor gets one tool: `swarm_worker` (`action: post_message|read_board|wait`).
+- Commands: `/swarm`, `/swarm-ui`, `/swarm-stop`.
+
+### Behaviour
+
+- **Wakes are address-driven.** A post wakes the members it names and nobody else. `kind` is a label;
+  `status`, `chat` and `monitor` posts wake nobody on their own. `wakeMode: "anything"` subscribes a
+  member to every post in its channels.
+- **`swarm_wait` sleeps on a sequence number** (`since`) instead of polling a timer, and returns
+  immediately with "nobody is coming" when every member is parked and nothing is pending.
+- **Channels.** `#main` plus one channel per work area; a worker posts to its home channel by default
+  and sees `#main` plus its own channels plus anything that names it. Posting does not subscribe.
+- **States.** `working`, `waiting` (parked on `#N`), `stopped` (revivable), `killed` (not). `add` on a
+  stopped name revives it; `kill` is final.
+- **`fork`** copies a member's conversation file and rewrites ids, so a new worker starts warm.
+- **`[done]`** in a post with no mentions mutes the monitor: the swarm has a terminator.
+- **Rate limit** of 800 ms between posts: `posting too fast; slow down and retry`.
+- Wall-clock budget (40 min) with a single coordinator interrupt, and a `swarm_wait` timeout that says
+  what is still running.
+
+### Pane
+
+`/swarm-ui` opens an 84% × 80% bordered overlay with `Board`, `Members` and `Graph` tabs, post blocks
+that expand in place, a member filter, a from×to mention matrix with replay, a scrollbar, mouse support
+(click a tab, a post or a member; wheel scrolls and pauses follow), and `PI_SWARM_UI_WIDTH` /
+`PI_SWARM_UI_HEIGHT` size overrides.
+
+### Package
+
+Ship as a pi package: `extensions/` entry, `skills/`, `prompts/` (`/swarm-plan`, `/swarm-review`),
+`pi-package` keyword, host libraries declared as `peerDependencies: "*"`, and a changelog Pi reads
+after an upgrade.

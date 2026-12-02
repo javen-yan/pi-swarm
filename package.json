@@ -1,0 +1,66 @@
+{
+  "name": "pi-swarm",
+  "version": "0.0.1",
+  "description": "Antigravity-style /swarm for pi: named workers on one channel-aware board, a verifier, and a live swarm pane",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "swarm",
+    "multi-agent",
+    "orchestration",
+    "agent-team"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/swarm.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts"
+    ],
+    "changelogPath": "./CHANGELOG.md",
+    "image": "https://raw.githubusercontent.com/javen-yan/pi-swarm/main/assets/preview.png"
+  },
+  "files": [
+    "index.ts",
+    "extensions",
+    "src",
+    "skills",
+    "prompts",
+    "assets/*.png",
+    "assets/*.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "author": {
+    "name": "javen-yan",
+    "email": "2023335616@qq.com"
+  },
+  "homepage": "https://github.com/javen-yan/pi-swarm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/javen-yan/pi-swarm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/javen-yan/pi-swarm/issues"
+  }
+}
