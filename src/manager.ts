@@ -7,6 +7,7 @@ import { BoardStore, boardDigest, MAIN, nowTs, parseChannels, parseMentions, par
 import {
 	emptyUsage,
 	type MemberRole,
+	type MemberState,
 	type SwarmMember,
 	type SwarmMeta,
 	type SwarmPost,
@@ -86,6 +87,20 @@ export function duration(ms: number): string {
 	if (minutes < 60) return seconds % 60 ? `${minutes}m${String(seconds % 60).padStart(2, "0")}s` : `${minutes}m`;
 	const hours = Math.floor(minutes / 60);
 	return minutes % 60 ? `${hours}h${String(minutes % 60).padStart(2, "0")}m` : `${hours}h`;
+}
+
+/** `2 working · 3 parked` — the widget line counts, in the pane's vocabulary. */
+function memberBits(members: SwarmMember[]): string[] {
+	const words: Record<MemberState, string> = { working: "working", waiting: "parked", stopped: "stopped", killed: "killed" };
+	const counts = new Map<MemberState, number>();
+	for (const m of members) counts.set(m.state, (counts.get(m.state) ?? 0) + 1);
+	const order: MemberState[] = ["working", "waiting", "stopped", "killed"];
+	const bits: string[] = [];
+	for (const state of order) {
+		const n = counts.get(state) ?? 0;
+		if (n) bits.push(`${n} ${words[state]}`);
+	}
+	return bits.length ? bits : ["no members"];
 }
 
 export interface WaitResult {
@@ -173,9 +188,8 @@ export class SwarmManager {
 				return;
 			}
 			const working = meta.members.filter((m) => m.state === "working").length;
-			const waiting = meta.members.filter((m) => m.state === "waiting").length;
 			const last = this.posts[this.posts.length - 1];
-			const bits = [`${working} working`, `${waiting} watching`];
+			const bits = memberBits(meta.members);
 			if (last) bits.push(`last @${last.from}`);
 			ctx.ui.setStatus("pi-swarm", `swarm ${working}/${meta.members.length}`);
 			ctx.ui.setWidget("pi-swarm", (tui: any, theme: any) => {
